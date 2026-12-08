@@ -237,15 +237,37 @@ and only one of them is ours:
 - **`packaging`** — ours. `altair` and `plotly` depend on it unpinned, so pip
   would otherwise upgrade it past the `packaging<25` that `mlflow-skinny`
   requires. `requirements.txt` caps it, and nothing here needs a newer one.
-- **`protobuf`** — **not** ours and pre-existing. CAI runtimes ship a protobuf
-  newer than `mlflow-skinny` accepts; it does not appear in pip's "Successfully
-  installed" list because nothing in this project installs or upgrades it.
-  Verify with `pip show protobuf` before touching it, and do not downgrade it to
-  satisfy mlflow unless you actually use the Experiments feature — that would
-  change a runtime package for everything else in the project.
+- **`protobuf`** — **not** ours and pre-existing. The runtime ships protobuf
+  7.34, which `mlflow-skinny 2.19` rejects (`protobuf<6`). It does not appear in
+  pip's "Successfully installed" list, because nothing in this project installs
+  or upgrades it: the conflict is already there on a clean runtime.
 
-Neither affects this project, which does not import mlflow or protobuf.
+Neither affects this project, which imports neither mlflow nor protobuf.
 
-Verified working combination on a CAI-like runtime: `streamlit 1.65`,
-`packaging 24.2`, `plotly 7.2`, `rdkit 2026.9`, `pandas 3.1`, `pyarrow 25` —
-full test suite green and all five tabs render.
+If you *do* need mlflow working in the same project, there is a version that
+satisfies both — Streamlit asks for `protobuf<8,>=5.26.1` and mlflow for
+`protobuf<6,>=3.12.0`, so the 5.x series is inside both ranges:
+
+```bash
+pip install "protobuf>=5.26.1,<6"
+```
+
+That installs into `~/.local`, shadowing the runtime copy, and is undone by
+`pip uninstall protobuf`. It is not needed for this demo, and it changes a
+package other things in the runtime may rely on, so only do it deliberately.
+
+### Verified version matrix
+
+Tested against the versions a CAI Python 3.10 runtime actually resolves — full
+test suite green, and the app renders with and without a cached run:
+
+| | version |
+|---|---|
+| Python | 3.10 (also developed on 3.12) |
+| streamlit | 1.65.0 |
+| pandas | 2.3.3 (also 3.1.2) |
+| rdkit | 2026.09.2 |
+| pyarrow | 25.0.1 |
+| plotly | 7.2.0 |
+| numpy | 2.2.6 |
+| packaging | 24.2 |

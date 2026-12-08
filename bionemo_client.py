@@ -44,7 +44,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import requests
 
-from config import ESMFOLD_ALPHABET, ESMFOLD_MAX_SEQUENCE, Settings
+from config import FOLD_ESMFOLD, FOLD_LIMITS, FOLD_OPENFOLD2, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +87,10 @@ class FoldResult:
     per_residue_confidence: list[float]
     mean_confidence: float
     elapsed_s: float
+    #: Backend-reported model confidence, when the service supplies one
+    #: (OpenFold2 does; ESMFold did not). Distinct from the per-residue
+    #: B-factor values above.
+    reported_confidence: float | None = None
     raw_keys: dict[str, Any] = field(default_factory=dict)
 
 
@@ -561,23 +565,82 @@ def parse_diffdock_response(payload: Any) -> tuple[list[str], list[float], str |
 # --------------------------------------------------------------------------
 
 
-def validate_sequence(sequence: str) -> str:
-    """Normalise and validate a sequence against the documented ESMFold limits."""
+def validate_sequence(sequence: str, backend: str = FOLD_OPENFOLD2) -> str:
+    """Normalise and validate a sequence against the backend's documented limits.
+
+    The two backends differ: OpenFold2 enforces the 20 standard amino acids and
+    a 1000-residue cap, while ESMFold also accepted X/B/U/O up to 1024. Checking
+    locally turns a server-side 422 into an actionable message.
+    """
+    max_length, alphabet = FOLD_LIMITS.get(backend, FOLD_LIMITS[FOLD_OPENFOLD2])
     cleaned = "".join(sequence.split()).upper()
     if not cleaned:
         raise ValueError("Sequence is empty.")
-    if len(cleaned) > ESMFOLD_MAX_SEQUENCE:
+    if len(cleaned) > max_length:
         raise ValueError(
-            f"Sequence is {len(cleaned)} characters; hosted ESMFold accepts at "
-            f"most {ESMFOLD_MAX_SEQUENCE}."
+            f"Sequence is {len(cleaned)} characters; {backend} accepts at most "
+            f"{max_length}."
         )
-    bad = sorted(set(cleaned) - ESMFOLD_ALPHABET)
+    bad = sorted(set(cleaned) - alphabet)
     if bad:
         raise ValueError(
-            f"Sequence contains characters outside the documented ESMFold "
+            f"Sequence contains characters outside the documented {backend} "
             f"alphabet: {bad}"
         )
     return cleaned
+
+
+def parse_openfold2_response(payload: Any) -> tuple[str, float | None, dict[str, Any]]:
+    """Extract PDB text and the reported confidence from an OpenFold2 response.
+
+    Documented shape::
+
+        {"structures_in_ranked_order": [
+            {"structure": "<pdb text>", "format": "pdb", "confidence": 0.0, ...}],
+         "of2_nim_handled_error_message": "no-handled-error"}
+
+    The service reports some failures in-band with HTTP 200, so the handled
+    error field is checked before anything else.
+    """
+    if not isinstance(payload, Mapping):
+        raise BioNeMoError(
+            f"Unexpected OpenFold2 response type: {type(payload).__name__}"
+        )
+
+    keys = _top_level_keys(payload)
+
+    handled = payload.get("of2_nim_handled_error_message")
+    if isinstance(handled, str) and handled and handled != "no-handled-error":
+        raise BioNeMoError(f"OpenFold2 reported an error: {handled}")
+
+    ranked = payload.get("structures_in_ranked_order")
+    if isinstance(ranked, Sequence) and not isinstance(ranked, (str, bytes)) and ranked:
+        first = ranked[0]
+        if isinstance(first, Mapping):
+            structure = first.get("structure")
+            if isinstance(structure, str) and "ATOM" in structure:
+                confidence = first.get("confidence")
+                confidence = (
+                    float(confidence)
+                    if isinstance(confidence, (int, float))
+                    and not isinstance(confidence, bool)
+                    else None
+                )
+                return structure, confidence, {
+                    "variant": "structures_in_ranked_order[0].structure",
+                    "keys": keys,
+                    "format": first.get("format"),
+                    "n_structures": len(ranked),
+                }
+        if isinstance(first, str) and "ATOM" in first:
+            return first, None, {
+                "variant": "structures_in_ranked_order[0]", "keys": keys
+            }
+
+    # Fall back to the ESMFold-style shapes, in case the service is swapped out
+    # behind the same configured path.
+    pdb, raw_keys = parse_esmfold_response(payload)
+    return pdb, None, {**raw_keys, "variant": f"fallback:{raw_keys.get('variant')}"}
 
 
 def extract_bfactors(pdb_text: str) -> list[float]:
@@ -607,21 +670,46 @@ def fold(
     session: requests.Session | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> FoldResult:
-    """Predict a structure with hosted ESMFold. Stateless."""
-    cleaned = validate_sequence(sequence)
-    payload, elapsed = invoke(
-        settings.esmfold_url, {"sequence": cleaned}, settings,
-        session=session, sleep=sleep,
-    )
-    pdb, raw_keys = parse_esmfold_response(payload)
+    """Predict a structure with the configured folding backend. Stateless.
+
+    Defaults to OpenFold2, because NVIDIA retired hosted ESMFold on 2026-08-24
+    and it now returns 404. ESMFold remains selectable for a self-hosted NIM.
+    """
+    backend = settings.fold_backend
+    cleaned = validate_sequence(sequence, backend)
+    reported: float | None = None
+
+    if backend == FOLD_ESMFOLD:
+        payload, elapsed = invoke(
+            settings.esmfold_url, {"sequence": cleaned}, settings,
+            session=session, sleep=sleep,
+        )
+        pdb, raw_keys = parse_esmfold_response(payload)
+    else:
+        body: dict[str, Any] = {"sequence": cleaned}
+        if settings.openfold2_models:
+            body["selected_models"] = list(settings.openfold2_models)
+        if settings.openfold2_relax:
+            body["relax_prediction"] = True
+        payload, elapsed = invoke(
+            settings.openfold2_url, body, settings, session=session, sleep=sleep,
+        )
+        pdb, reported, raw_keys = parse_openfold2_response(payload)
+
     confidences = extract_bfactors(pdb)
     mean_conf = sum(confidences) / len(confidences) if confidences else 0.0
-    raw_keys = {**raw_keys, "sequence_length": len(cleaned)}
+    raw_keys = {
+        **raw_keys,
+        "backend": backend,
+        "sequence_length": len(cleaned),
+        "reported_confidence": reported,
+    }
     return FoldResult(
         pdb=pdb,
         per_residue_confidence=confidences,
         mean_confidence=mean_conf,
         elapsed_s=elapsed,
+        reported_confidence=reported,
         raw_keys=raw_keys,
     )
 

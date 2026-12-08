@@ -209,9 +209,9 @@ class TestFoldFailureIsNonFatal:
             body=mini_pdb,
             status=200,
         )
-        # ESMFold: entitlement failure, exactly as observed live.
+        # The fold endpoint is dead, exactly as observed live with ESMFold.
         responses.post(
-            settings.esmfold_url,
+            settings.fold_url,
             json={"status": 404, "title": "Not Found", "detail": "Function ...: Not found for account ..."},
             status=404,
         )
@@ -253,7 +253,7 @@ class TestFoldFailureIsNonFatal:
             cfg.RCSB_PDB_URL.format(pdb_id=cfg.TARGET_PDB_ID),
             body=mini_pdb, status=200,
         )
-        responses.post(settings.esmfold_url, json={}, status=404)
+        responses.post(settings.fold_url, json={}, status=404)
         responses.post(
             settings.molmim_url, json={"generated": ["CCO"]}, status=200
         )

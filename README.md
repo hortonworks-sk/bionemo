@@ -41,7 +41,7 @@ crystal frame first, so the two sets of numbers are comparable.
 
 | Stage | Service | What it does |
 |---|---|---|
-| 1 Fold | hosted **ESMFold** | EGFR sequence → predicted structure. Per-residue confidence is in the PDB B-factor column. |
+| 1 Fold | hosted **OpenFold2** | EGFR sequence → predicted structure. Per-residue confidence is in the PDB B-factor column. |
 | 2 Generate | hosted **MolMIM** | CMA-ES search around each seed, optimising QED. |
 | 3 Filter | local **RDKit** | MW, LogP, HBD, HBA, TPSA, QED; dedupe by canonical SMILES; keep ≤ 1 Lipinski violation. |
 | 4 Dock | hosted **DiffDock** | Top compounds by QED, into both receptors, keeping every pose. |
@@ -174,19 +174,63 @@ build.nvidia.com rather than from memory:
 
 | Model | Hosted path | Request |
 |---|---|---|
-| ESMFold | `POST /v1/biology/nvidia/esmfold` | `{"sequence": str}`, ≤ 1024 chars |
+| OpenFold2 | `POST /v1/biology/openfold/openfold2/predict-structure-from-msa-and-template` | `{"sequence": str}`, ≤ 1000, strict 20-AA alphabet; optional `selected_models`, `relax_prediction` |
+| ESMFold | `POST /v1/biology/nvidia/esmfold` | `{"sequence": str}`, ≤ 1024 chars — **retired, returns 404** |
 | MolMIM | `POST /v1/biology/nvidia/molmim/generate` | `smi`, `algorithm`, `num_molecules` 1–100, `iterations`, `property_name`, `particles`, `minimize`, `min_similarity`, `scaled_radius` |
 | DiffDock | `POST /v1/biology/mit/diffdock` | `protein`, `ligand`, `ligand_file_type`, `num_poses` ≤ 100, `time_divisions` 3–20, `steps` ≤ 18, `save_trajectory`, `is_staged` |
 
-All three are reachable hosted endpoints; **none is download-only.** Note the
-ESMFold path is under `nvidia/`, not `meta/`.
+### Hosted ESMFold is retired — this project uses OpenFold2
+
+NVIDIA retired hosted ESMFold on **2026-08-24**. A live call with a valid key
+now returns:
+
+```
+HTTP 404 {"detail":"Function 'a68c59e0-...': Not found for account '...'"}
+```
+
+That is the sunset, not an entitlement or path problem — the same key gets HTTP
+200 from MolMIM. The build.nvidia.com page still advertises the endpoint and is
+simply stale. ESM2 (08/24/2026) and AlphaFold2 / AlphaFold2-Multimer
+(09/24/2026) are sunset as well, and there is no public ESMFold container
+either, only "Apply to Self-Host".
+
+So **the default folding backend is OpenFold2**, the closest surviving drop-in:
+sequence in, PDB text out. Set `FOLD_BACKEND=esmfold` to point stage 1 at a
+self-hosted BioNeMo NIM, or if the hosted endpoint ever returns.
+
+Two differences from ESMFold that the code enforces locally, so you get a clear
+message instead of a server-side 422:
+
+- **Alphabet**: OpenFold2 accepts only the 20 standard amino acids
+  (`^[ARNDCQEGHILKMFPSTWYV]+$`), rejecting `X/B/U/O/Z` which ESMFold allowed.
+- **Length**: 1000 residues rather than 1024.
+
+1M17 chain A is 333 residues of standard amino acids, so it satisfies both; a
+test asserts this, because the demo cannot fold its own target otherwise.
+
+OpenFold2 also returns a scalar model confidence of its own, surfaced as
+`FoldResult.reported_confidence` and kept distinct from the per-residue
+B-factor values. It reports some failures **in-band with HTTP 200** via
+`of2_nim_handled_error_message`, which the parser checks first.
+
+Other live hosted folders, if you want to swap: **Boltz-2**
+(`/v1/biology/mit/boltz2/predict`, returns mmCIF, can also predict binding
+affinity) and **OpenFold3** (`/v1/biology/openfold/openfold3/predict`). Both
+would need mmCIF handling, which this project does not have.
+
+**Stage 1 is non-fatal.** If folding fails for any reason, the run records it,
+drops the `esmfold` receptor from docking, and the Fold tab falls back to the
+experimental structure — stages 2-5 are unaffected.
 
 **Not verifiable without a live key** — the code reads every documented spelling
 and records which one it saw in `run_meta.json` under
 `observed_response_schemas`:
 
-- **ESMFold's response key.** Undocumented. The parser accepts `pdbs[0]`, `pdb`,
-  `structure`, a bare string, or any value containing ATOM records.
+- **OpenFold2's response**, confirmed only from its published OpenAPI spec, not
+  from a live call. The parser reads
+  `structures_in_ranked_order[0].structure` and falls back to the ESMFold
+  shapes. Whether the hosted endpoint runs its own MSA search when no
+  `alignments` are supplied is also unconfirmed — it may affect quality.
 - **DiffDock's response field names.** The self-hosted docs and NVIDIA's
   notebooks use `ligand_positions` / `position_confidence`; the hosted model
   card says `docked_ligand` / `pose_confidence`. Both are handled.

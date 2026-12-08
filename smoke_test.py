@@ -50,28 +50,40 @@ def _dump(path: Path, name: str, payload: object) -> None:
     print(f"        raw response -> {target}")
 
 
-def check_esmfold(settings: Settings, dump_dir: Path | None) -> bool:
-    name = "esmfold"
+def check_fold(settings: Settings, dump_dir: Path | None) -> bool:
+    """Check whichever folding backend is configured.
+
+    Defaults to OpenFold2: NVIDIA retired hosted ESMFold on 2026-08-24 and it
+    now answers 404 for every account.
+    """
+    name = settings.fold_backend
     try:
-        payload, elapsed = client.invoke(
-            settings.esmfold_url, {"sequence": TINY_SEQUENCE}, settings
-        )
+        result = client.fold(TINY_SEQUENCE, settings)
         if dump_dir:
-            _dump(dump_dir, name, payload)
-        pdb, raw_keys = client.parse_esmfold_response(payload)
-        confidences = client.extract_bfactors(pdb)
-        mean = sum(confidences) / len(confidences) if confidences else 0.0
+            _dump(dump_dir, f"fold_{name}", {
+                "note": "parsed result; re-run with the raw dump below for the full body",
+                "pdb_first_200": result.pdb[:200],
+                "raw_keys": result.raw_keys,
+            })
+        mean = result.mean_confidence
+        extra = (
+            f", reported confidence {result.reported_confidence:.3f}"
+            if result.reported_confidence is not None else ""
+        )
         print(
             _line(
                 name, PASS,
-                f"{len(confidences)} residues, mean B-factor {mean:.1f}, "
-                f"response shape {raw_keys.get('variant')!r}",
-                elapsed,
+                f"{len(result.per_residue_confidence)} residues, mean B-factor "
+                f"{mean:.1f}{extra}, shape {result.raw_keys.get('variant')!r}",
+                result.elapsed_s,
             )
         )
         return True
     except Exception as exc:
         print(_line(name, FAIL, f"{type(exc).__name__}: {exc}"))
+        if "404" in str(exc) and name == cfg.FOLD_ESMFOLD:
+            print("        Hosted ESMFold was retired on 2026-08-24. Use the")
+            print("        default backend instead: unset FOLD_BACKEND.")
         return False
 
 
@@ -162,7 +174,7 @@ def check_diffdock(
 
 #: Ordered cheapest-first, so a key or quota problem shows up before the slow
 #: docking call rather than after it.
-CHECKS = ("molmim", "esmfold", "diffdock")
+CHECKS = ("molmim", "fold", "diffdock")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -216,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     print(f"  key:  set ({len(settings.api_key or '')} chars, value never printed)")
     print(f"  base: {settings.base_url}")
+    print(f"  fold: {settings.fold_backend} -> {settings.fold_url}")
     print("-" * 72)
 
     dump_dir = settings.results_dir / "raw" if args.dump_raw else None
@@ -226,8 +239,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in selected:
         if name == "diffdock":
             results[name] = check_diffdock(settings, dump_dir, args.small_protein)
-        elif name == "esmfold":
-            results[name] = check_esmfold(settings, dump_dir)
+        elif name == "fold":
+            results[name] = check_fold(settings, dump_dir)
         else:
             results[name] = check_molmim(settings, dump_dir)
     elapsed = time.monotonic() - started

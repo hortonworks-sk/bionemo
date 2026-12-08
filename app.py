@@ -289,6 +289,19 @@ def render_sidebar(settings: Settings) -> Settings:
     )
     settings = settings.with_overrides(viewer=viewer_choice)
 
+    backend_choice = st.sidebar.radio(
+        "Folding backend",
+        options=list(cfg.FOLD_BACKENDS),
+        index=list(cfg.FOLD_BACKENDS).index(settings.fold_backend),
+        format_func=lambda b: cfg.FOLD_BACKEND_LABELS.get(b, b),
+        help=(
+            "NVIDIA retired hosted ESMFold on 2026-08-24; it now returns 404 "
+            "for every account. OpenFold2 is the hosted replacement. ESMFold "
+            "is kept for a self-hosted BioNeMo NIM."
+        ),
+    )
+    settings = settings.with_overrides(fold_backend=backend_choice)
+
     st.sidebar.divider()
     st.sidebar.caption(DATA_NOTE)
 
@@ -339,10 +352,12 @@ def execute_live_run(settings: Settings) -> None:
 
 def tab_fold(run: pipeline.CachedRun, settings: Settings, dark: bool, viewer: str) -> None:
     st.subheader("1 · Fold the target")
+    backend = str(run.meta.get("params", {}).get("fold_backend") or settings.fold_backend)
     st.caption(
-        "Hosted **ESMFold** predicts the EGFR kinase-domain structure from "
-        "sequence alone. Per-residue confidence is stored in the PDB B-factor "
-        "column and drives the colouring below."
+        f"Hosted **{cfg.FOLD_BACKEND_LABELS.get(backend, backend)}** predicts "
+        "the EGFR kinase-domain structure from sequence alone. Per-residue "
+        "confidence is stored in the PDB B-factor column and drives the "
+        "colouring below."
     )
 
     if not run.esmfold_pdb:

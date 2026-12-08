@@ -38,10 +38,37 @@ CRYSTAL_LIGAND_SEED = "erlotinib"
 RCSB_FASTA_URL = "https://www.rcsb.org/fasta/entry/{pdb_id}/display"
 RCSB_PDB_URL = "https://files.rcsb.org/download/{pdb_id}.pdb"
 
-#: Hosted ESMFold accepts up to 1024 characters (verified on build.nvidia.com).
-#: 1M17 chain A is 333 aa, so no truncation is needed in practice.
-ESMFOLD_MAX_SEQUENCE = 1024
-ESMFOLD_ALPHABET = frozenset("ACDEFGHIKLMNPQRSTVWYXBOU")
+# --------------------------------------------------------------------------
+# Folding backends
+# --------------------------------------------------------------------------
+# NVIDIA retired hosted ESMFold on 2026-08-24; a live call now returns HTTP 404
+# ("Function ...: Not found for account") even though its build.nvidia.com page
+# still advertises the endpoint. ESM2 and AlphaFold2 are sunset too. OpenFold2
+# is the closest surviving drop-in: sequence in, PDB text out.
+#
+# ESMFold is kept selectable because a self-hosted BioNeMo NIM still serves it,
+# and because the hosted endpoint may yet come back.
+FOLD_OPENFOLD2 = "openfold2"
+FOLD_ESMFOLD = "esmfold"
+FOLD_BACKENDS = (FOLD_OPENFOLD2, FOLD_ESMFOLD)
+
+FOLD_BACKEND_LABELS = {
+    FOLD_OPENFOLD2: "OpenFold2 (hosted)",
+    FOLD_ESMFOLD: "ESMFold (retired on the hosted tier; self-hosted NIM only)",
+}
+
+#: Per-backend (max sequence length, permitted alphabet).
+#: OpenFold2 enforces ``^[ARNDCQEGHILKMFPSTWYV]+$`` -- the 20 standard amino
+#: acids only, rejecting X/B/U/O/Z, which ESMFold accepted. 1M17 chain A is
+#: 333 aa of standard residues, so it satisfies both.
+FOLD_LIMITS: dict[str, tuple[int, frozenset[str]]] = {
+    FOLD_OPENFOLD2: (1000, frozenset("ARNDCQEGHILKMFPSTWYV")),
+    FOLD_ESMFOLD: (1024, frozenset("ACDEFGHIKLMNPQRSTVWYXBOU")),
+}
+
+# Retained for backwards compatibility with anything importing these directly.
+ESMFOLD_MAX_SEQUENCE = FOLD_LIMITS[FOLD_ESMFOLD][0]
+ESMFOLD_ALPHABET = FOLD_LIMITS[FOLD_ESMFOLD][1]
 
 #: Receptors we can dock into. "experimental" is the 1M17 crystal structure with
 #: only ATOM records kept (which also removes the AQ4 ligand and waters);
@@ -102,8 +129,16 @@ class Settings:
     base_url: str = "https://health.api.nvidia.com/v1/biology"
     status_url: str = "https://health.api.nvidia.com/v1/status"
     esmfold_path: str = "nvidia/esmfold"
+    openfold2_path: str = "openfold/openfold2/predict-structure-from-msa-and-template"
     molmim_path: str = "nvidia/molmim/generate"
     diffdock_path: str = "mit/diffdock"
+
+    # --- folding ----------------------------------------------------------
+    fold_backend: str = FOLD_OPENFOLD2
+    #: OpenFold2 runs up to 5 model parameter sets. One is plenty for a demo
+    #: and is markedly faster.
+    openfold2_models: tuple[int, ...] = (1,)
+    openfold2_relax: bool = False
 
     # --- HTTP behaviour ---------------------------------------------------
     request_timeout: float = 120.0
@@ -154,6 +189,21 @@ class Settings:
         return f"{self.base_url.rstrip('/')}/{self.esmfold_path.lstrip('/')}"
 
     @property
+    def openfold2_url(self) -> str:
+        return f"{self.base_url.rstrip('/')}/{self.openfold2_path.lstrip('/')}"
+
+    @property
+    def fold_url(self) -> str:
+        """Endpoint for the selected folding backend."""
+        if self.fold_backend == FOLD_ESMFOLD:
+            return self.esmfold_url
+        return self.openfold2_url
+
+    @property
+    def fold_limits(self) -> tuple[int, frozenset[str]]:
+        return FOLD_LIMITS.get(self.fold_backend, FOLD_LIMITS[FOLD_OPENFOLD2])
+
+    @property
     def molmim_url(self) -> str:
         return f"{self.base_url.rstrip('/')}/{self.molmim_path.lstrip('/')}"
 
@@ -187,7 +237,10 @@ class Settings:
         """Everything worth recording in run_meta.json. Never the API key."""
         return {
             "base_url": self.base_url,
+            "fold_backend": self.fold_backend,
+            "fold_path": self.fold_url.replace(self.base_url.rstrip("/") + "/", ""),
             "esmfold_path": self.esmfold_path,
+            "openfold2_path": self.openfold2_path,
             "molmim_path": self.molmim_path,
             "diffdock_path": self.diffdock_path,
             "target_pdb_id": TARGET_PDB_ID,
@@ -228,11 +281,17 @@ class Settings:
         if viewer not in {VIEWER_PY3DMOL, VIEWER_MOLSTAR}:
             viewer = VIEWER_PY3DMOL
 
+        backend = _env_str("FOLD_BACKEND", FOLD_OPENFOLD2).strip().lower()
+        if backend not in FOLD_BACKENDS:
+            backend = FOLD_OPENFOLD2
+
         return cls(
             api_key=os.environ.get("NVIDIA_API_KEY") or None,
             base_url=_env_str("BIONEMO_BASE_URL", cls.base_url),
             status_url=_env_str("BIONEMO_STATUS_URL", cls.status_url),
             esmfold_path=_env_str("ESMFOLD_PATH", cls.esmfold_path),
+            openfold2_path=_env_str("OPENFOLD2_PATH", cls.openfold2_path),
+            fold_backend=backend,
             molmim_path=_env_str("MOLMIM_PATH", cls.molmim_path),
             diffdock_path=_env_str("DIFFDOCK_PATH", cls.diffdock_path),
             request_timeout=_env_float("BIONEMO_TIMEOUT", cls.request_timeout),

@@ -24,6 +24,7 @@ from bionemo_client import (
     parse_diffdock_response,
     parse_esmfold_response,
     parse_molmim_response,
+    parse_openfold2_response,
 )
 
 PDB_TEXT = (
@@ -77,6 +78,106 @@ class TestParseEsmfold:
     def test_string_without_atom_records_is_rejected(self):
         with pytest.raises(BioNeMoError):
             parse_esmfold_response("this is not a structure")
+
+
+class TestParseOpenfold2:
+    """OpenFold2 is the default backend since hosted ESMFold was retired."""
+
+    def test_documented_shape(self):
+        payload = {
+            "structures_in_ranked_order": [
+                {
+                    "structure": PDB_TEXT,
+                    "format": "pdb",
+                    "relaxed": False,
+                    "rank_by_confidence": 0,
+                    "confidence": 0.87,
+                    "model_param_set": 1,
+                }
+            ],
+            "input_id": "egfr",
+            "metrics": {},
+            "of2_nim_handled_error_message": "no-handled-error",
+        }
+        pdb, confidence, keys = parse_openfold2_response(payload)
+        assert pdb == PDB_TEXT
+        assert confidence == pytest.approx(0.87)
+        assert keys["variant"] == "structures_in_ranked_order[0].structure"
+        assert keys["n_structures"] == 1
+
+    def test_takes_the_top_ranked_structure(self):
+        payload = {
+            "structures_in_ranked_order": [
+                {"structure": PDB_TEXT, "confidence": 0.9},
+                {"structure": "ATOM  other\nEND\n", "confidence": 0.2},
+            ]
+        }
+        pdb, confidence, keys = parse_openfold2_response(payload)
+        assert pdb == PDB_TEXT
+        assert confidence == pytest.approx(0.9)
+        assert keys["n_structures"] == 2
+
+    def test_in_band_error_is_raised_despite_http_200(self):
+        """OpenFold2 reports some failures in the body, not the status code."""
+        with pytest.raises(BioNeMoError, match="sequence contains"):
+            parse_openfold2_response(
+                {"of2_nim_handled_error_message": "sequence contains invalid chars"}
+            )
+
+    def test_no_handled_error_sentinel_is_not_treated_as_an_error(self):
+        payload = {
+            "structures_in_ranked_order": [{"structure": PDB_TEXT}],
+            "of2_nim_handled_error_message": "no-handled-error",
+        }
+        pdb, _, _ = parse_openfold2_response(payload)
+        assert pdb == PDB_TEXT
+
+    def test_missing_confidence_is_none_not_zero(self):
+        payload = {"structures_in_ranked_order": [{"structure": PDB_TEXT}]}
+        _, confidence, _ = parse_openfold2_response(payload)
+        assert confidence is None
+
+    def test_falls_back_to_esmfold_shapes(self):
+        """Guards against the configured path being swapped behind our back."""
+        pdb, _, keys = parse_openfold2_response({"pdbs": [PDB_TEXT]})
+        assert pdb == PDB_TEXT
+        assert keys["variant"].startswith("fallback:")
+
+    def test_unparseable_raises_with_keys(self):
+        with pytest.raises(BioNeMoError, match="Top-level keys|could not"):
+            parse_openfold2_response({"nothing": "useful"})
+
+
+class TestBackendLimits:
+    def test_openfold2_rejects_the_extended_alphabet(self):
+        """OpenFold2 allows only the 20 standard residues; ESMFold took X/B/U/O."""
+        with pytest.raises(ValueError, match="openfold2"):
+            client.validate_sequence("MKTAYX", "openfold2")
+        assert client.validate_sequence("MKTAYX", "esmfold") == "MKTAYX"
+
+    def test_length_caps_differ(self):
+        assert client.validate_sequence("A" * 1000, "openfold2")
+        with pytest.raises(ValueError, match="at most 1000"):
+            client.validate_sequence("A" * 1001, "openfold2")
+        assert client.validate_sequence("A" * 1024, "esmfold")
+        with pytest.raises(ValueError, match="at most 1024"):
+            client.validate_sequence("A" * 1025, "esmfold")
+
+    def test_the_real_target_satisfies_the_default_backend(self):
+        """1M17 chain A must pass, or the demo cannot fold its own target."""
+        import config as cfg
+
+        egfr = (
+            "GSHMASGEAPNQALLRILKETEFKKIKVLGSGAFGTVYKGLWIPEGEKVKIPVAIKELREA"
+            "TSPKANKEILDEAYVMASVDNPHVCRLLGICLTSTVQLITQLMPFGCLLDYVREHKDNIGS"
+            "QYLLNWCVQIAKGMNYLEDRRLVHRDLAARNVLVKTPQHVKITDFGLAKLLGAEEKEYHAE"
+            "GGKVPIKWMALESILHRIYTHQSDVWSYGVTVWELMTFGSKPYDGIPASEISSILEKGERL"
+            "PQPPICTIDVYMIMVKCWMIDADSRPKFRELIIEFSKMARDPQRYLVIQGDERMHLPSPTD"
+            "SNFYRALMDEEDMDDVVDADEYLIPQQG"
+        )
+        assert len(egfr) == 333
+        for backend in cfg.FOLD_BACKENDS:
+            assert client.validate_sequence(egfr, backend) == egfr
 
 
 class TestExtractBfactors:
@@ -381,12 +482,41 @@ class TestInvoke:
 
 class TestStageCallables:
     @responses.activate
-    def test_fold_returns_confidences_and_mean(self, settings, no_sleep):
-        responses.post(settings.esmfold_url, json={"pdbs": [PDB_TEXT]}, status=200)
+    def test_fold_uses_openfold2_by_default(self, settings, no_sleep):
+        """Hosted ESMFold was retired on 2026-08-24, so OpenFold2 is default."""
+        assert settings.fold_backend == "openfold2"
+        responses.post(
+            settings.openfold2_url,
+            json={
+                "structures_in_ranked_order": [
+                    {"structure": PDB_TEXT, "format": "pdb", "confidence": 0.91}
+                ],
+                "of2_nim_handled_error_message": "no-handled-error",
+            },
+            status=200,
+        )
         result = client.fold("MKT", settings, sleep=no_sleep)
         assert result.pdb == PDB_TEXT
         assert result.per_residue_confidence == [85.50, 70.50]
         assert result.mean_confidence == pytest.approx(78.0)
+        assert result.reported_confidence == pytest.approx(0.91)
+        assert result.raw_keys["backend"] == "openfold2"
+
+        sent = json.loads(responses.calls[0].request.body)
+        assert sent["sequence"] == "MKT"
+        # One parameter set is enough for a demo and is much faster.
+        assert sent["selected_models"] == [1]
+
+    @responses.activate
+    def test_fold_can_still_target_a_self_hosted_esmfold(self, settings, no_sleep):
+        esmfold = settings.with_overrides(fold_backend="esmfold")
+        responses.post(esmfold.esmfold_url, json={"pdbs": [PDB_TEXT]}, status=200)
+        result = client.fold("MKT", esmfold, sleep=no_sleep)
+        assert result.pdb == PDB_TEXT
+        assert result.raw_keys["backend"] == "esmfold"
+        assert result.reported_confidence is None
+        sent = json.loads(responses.calls[0].request.body)
+        assert sent == {"sequence": "MKT"}  # ESMFold took nothing else
 
     @responses.activate
     def test_generate_sends_the_verified_request_schema(self, settings, no_sleep):

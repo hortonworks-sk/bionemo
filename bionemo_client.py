@@ -146,6 +146,24 @@ def build_headers(settings: Settings) -> dict[str, str]:
     }
 
 
+def _payload_size(payload: Mapping[str, Any]) -> int:
+    """Serialized size of a request body, in bytes."""
+    try:
+        return len(json.dumps(dict(payload)).encode("utf-8"))
+    except (TypeError, ValueError):
+        return -1
+
+
+def _format_bytes(size: int) -> str:
+    if size < 0:
+        return "unknown size"
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.0f} KiB"
+    return f"{size / (1024 * 1024):.1f} MiB"
+
+
 def _retry_after_seconds(response: requests.Response, attempt: int, base: float) -> float:
     """Honour ``Retry-After`` when present, else exponential backoff + jitter."""
     header = response.headers.get("Retry-After")
@@ -236,9 +254,14 @@ def invoke(
                 if attempt >= settings.max_retries:
                     raise BioNeMoHTTPError(response.status_code, url, response.text)
                 delay = _retry_after_seconds(response, attempt, settings.backoff_base)
+                # Include the body: a deterministic 5xx is usually a rejected
+                # payload, and waiting out every retry to see why is painful.
                 logger.warning(
-                    "HTTP %d from %s (attempt %d/%d); retrying in %.1fs",
-                    response.status_code, url, attempt + 1, settings.max_retries, delay,
+                    "HTTP %d from %s (attempt %d/%d, request %s); retrying in "
+                    "%.1fs. Response: %s",
+                    response.status_code, url, attempt + 1, settings.max_retries,
+                    _format_bytes(_payload_size(payload)), delay,
+                    (response.text or "<empty body>")[:300],
                 )
                 sleep(min(delay, max(remaining(), 0.0)))
                 continue

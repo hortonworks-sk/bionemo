@@ -94,6 +94,29 @@ def extract_hetatm(pdb_text: str, resname: str, chain: str | None = None) -> str
     return "\n".join(kept) + "\n"
 
 
+def truncate_to_residues(pdb_text: str, max_residues: int) -> str:
+    """Keep only the first ``max_residues`` residues, by order of appearance.
+
+    Used to shrink a receptor for diagnostics: hosted endpoints have request
+    size limits, so a small receptor distinguishes "my request schema is wrong"
+    from "my payload is too big".
+    """
+    kept: list[str] = []
+    seen: list[str] = []
+    for line in pdb_text.splitlines():
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        # Residue identity is chain + sequence number + insertion code.
+        key = line[21:27]
+        if key not in seen:
+            if len(seen) >= max_residues:
+                break
+            seen.append(key)
+        kept.append(line.rstrip())
+    kept.append("END")
+    return "\n".join(kept) + "\n"
+
+
 def mean_bfactor(pdb_text: str, ca_only: bool = True) -> float:
     """Mean B-factor. For ESMFold output this is mean per-residue confidence."""
     values = bfactors(pdb_text, ca_only=ca_only)

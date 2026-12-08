@@ -105,7 +105,9 @@ def check_molmim(settings: Settings, dump_dir: Path | None) -> bool:
         return False
 
 
-def check_diffdock(settings: Settings, dump_dir: Path | None) -> bool:
+def check_diffdock(
+    settings: Settings, dump_dir: Path | None, max_residues: int | None = None
+) -> bool:
     name = "diffdock"
     pdb_path = Path(settings.data_dir) / f"{cfg.TARGET_PDB_ID}.pdb"
     try:
@@ -119,7 +121,14 @@ def check_diffdock(settings: Settings, dump_dir: Path | None) -> bool:
             protein = su.atom_records_only(
                 pipeline.fetch_target_pdb(cfg.TARGET_PDB_ID), cfg.TARGET_CHAIN
             )
+        if max_residues:
+            protein = su.truncate_to_residues(protein, max_residues)
         ligand = su.smiles_to_sdf(TINY_SMILES)
+
+        print(
+            f"        protein {protein.count(chr(10))} ATOM lines, "
+            f"request ~{len(protein) // 1024} KiB"
+        )
 
         body = {
             "protein": protein,
@@ -150,11 +159,9 @@ def check_diffdock(settings: Settings, dump_dir: Path | None) -> bool:
         return False
 
 
-CHECKS = {
-    "esmfold": check_esmfold,
-    "molmim": check_molmim,
-    "diffdock": check_diffdock,
-}
+#: Ordered cheapest-first, so a key or quota problem shows up before the slow
+#: docking call rather than after it.
+CHECKS = ("molmim", "esmfold", "diffdock")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -163,9 +170,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--only",
-        choices=sorted(CHECKS),
+        choices=CHECKS,
         action="append",
         help="Check only this endpoint (repeatable).",
+    )
+    parser.add_argument(
+        "--small-protein",
+        type=int,
+        metavar="N",
+        help=(
+            "Send only the first N residues to DiffDock. Use this to tell a "
+            "rejected-payload error apart from a wrong request schema: if 60 "
+            "residues succeed where the full receptor 500s, the limit is size."
+        ),
     )
     parser.add_argument(
         "--dump-raw",
@@ -189,10 +206,17 @@ def main(argv: list[str] | None = None) -> int:
     print("-" * 72)
 
     dump_dir = settings.results_dir / "raw" if args.dump_raw else None
-    selected = args.only or sorted(CHECKS)
+    selected = args.only or list(CHECKS)
 
     started = time.monotonic()
-    results = {name: CHECKS[name](settings, dump_dir) for name in selected}
+    results: dict[str, bool] = {}
+    for name in selected:
+        if name == "diffdock":
+            results[name] = check_diffdock(settings, dump_dir, args.small_protein)
+        elif name == "esmfold":
+            results[name] = check_esmfold(settings, dump_dir)
+        else:
+            results[name] = check_molmim(settings, dump_dir)
     elapsed = time.monotonic() - started
 
     print("-" * 72)
@@ -205,6 +229,12 @@ def main(argv: list[str] | None = None) -> int:
         print("  Common causes: key not entitled to that model, free-tier credits")
         print("  exhausted, or the endpoint path moved. Override a path with the")
         print("  ESMFOLD_PATH / MOLMIM_PATH / DIFFDOCK_PATH env vars.")
+        if "diffdock" in failed:
+            print()
+            print("  DiffDock sends the whole receptor inline, so a repeatable 5xx")
+            print("  often means the request body was too large. Re-run with")
+            print("  `--small-protein 60`: if that passes, the schema is right and")
+            print("  the full receptor is over the limit.")
     print()
     return 0 if not failed else 1
 

@@ -50,6 +50,32 @@ class TestExtractHetatm:
         assert su.extract_hetatm(mini_pdb, "XYZ") == ""
 
 
+class TestTruncateToResidues:
+    def test_keeps_the_requested_number_of_residues(self, mini_pdb):
+        result = su.truncate_to_residues(su.atom_records_only(mini_pdb), 2)
+        residues = {line[21:27] for line in result.splitlines() if line.startswith("ATOM")}
+        assert len(residues) == 2
+
+    def test_keeps_whole_residues_not_partial(self, mini_pdb):
+        """Cutting mid-residue would hand DiffDock a broken receptor."""
+        result = su.truncate_to_residues(su.atom_records_only(mini_pdb), 2)
+        # MET and LYS have 4 atoms each in the fixture.
+        assert len([l for l in result.splitlines() if l.startswith("ATOM")]) == 8
+
+    def test_shrinks_the_payload(self, mini_pdb):
+        full = su.atom_records_only(mini_pdb)
+        assert len(su.truncate_to_residues(full, 1)) < len(full)
+
+    def test_asking_for_more_than_exists_returns_everything(self, mini_pdb):
+        full = su.atom_records_only(mini_pdb)
+        truncated = su.truncate_to_residues(full, 999)
+        assert truncated.count("ATOM") == full.count("ATOM")
+
+    def test_output_is_still_parseable_as_a_structure(self, mini_pdb):
+        result = su.truncate_to_residues(su.atom_records_only(mini_pdb), 3)
+        assert su.bfactors(result) == [85.50, 70.25, 42.00]
+
+
 class TestBfactors:
     def test_ca_only_by_default(self, mini_pdb):
         assert su.bfactors(mini_pdb) == [85.50, 70.25, 42.00, 55.00]

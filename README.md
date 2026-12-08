@@ -227,3 +227,25 @@ The 3D viewer defaults to **py3Dmol** (current, zero-dependency, pure wheel).
 `streamlit-molstar` is supported via `VIEWER=molstar` but is not installed by
 default — its last release was January 2024 and it ships as an sdist. If it is
 selected but missing, the app falls back to py3Dmol and says so.
+
+## Installing in a Cloudera AI runtime
+
+`pip install -r requirements.txt` in a CAI session may print dependency
+conflicts against the runtime's preinstalled `mlflow-skinny`. There are two,
+and only one of them is ours:
+
+- **`packaging`** — ours. `altair` and `plotly` depend on it unpinned, so pip
+  would otherwise upgrade it past the `packaging<25` that `mlflow-skinny`
+  requires. `requirements.txt` caps it, and nothing here needs a newer one.
+- **`protobuf`** — **not** ours and pre-existing. CAI runtimes ship a protobuf
+  newer than `mlflow-skinny` accepts; it does not appear in pip's "Successfully
+  installed" list because nothing in this project installs or upgrades it.
+  Verify with `pip show protobuf` before touching it, and do not downgrade it to
+  satisfy mlflow unless you actually use the Experiments feature — that would
+  change a runtime package for everything else in the project.
+
+Neither affects this project, which does not import mlflow or protobuf.
+
+Verified working combination on a CAI-like runtime: `streamlit 1.65`,
+`packaging 24.2`, `plotly 7.2`, `rdkit 2026.9`, `pandas 3.1`, `pyarrow 25` —
+full test suite green and all five tabs render.

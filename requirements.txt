@@ -7,6 +7,12 @@ pandas>=2.0
 pyarrow>=14.0          # parquet, incl. list<string> columns for pose SDFs
 numpy>=1.24
 
+# Capped to stay compatible with the mlflow-skinny preinstalled in Cloudera AI
+# runtimes (it requires packaging<25). Nothing here needs a newer one: only
+# altair and plotly depend on packaging, both unpinned. Without this cap pip
+# upgrades it and prints a dependency-conflict warning against mlflow.
+packaging<25
+
 # --- cheminformatics ---
 rdkit>=2023.9          # official PyPI wheels; CPU-only
 biopython>=1.81        # Bio.PDB: parsing, Superimposer, RMSD

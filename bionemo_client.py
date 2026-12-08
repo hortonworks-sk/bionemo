@@ -1,0 +1,684 @@
+"""HTTP client for the NVIDIA-hosted BioNeMo endpoints.
+
+Three stateless callables -- :func:`fold`, :func:`generate_molecules` and
+:func:`dock` -- each take explicit inputs and return a dataclass. They hold no
+state and do no caching, so they can be wrapped as LLM tools unchanged.
+
+Everything about the wire protocol lives in :func:`invoke`:
+
+* bearer auth built from the environment (never hardcoded)
+* ``NVCF-POLL-SECONDS`` request header
+* HTTP 202 -> read the request id from the ``NVCF-REQID`` response header
+  (case-insensitively) or a ``reqId`` body field, then poll
+  ``GET {status_url}/{req_id}`` until it stops returning 202
+* HTTP 302 -> follow the ``Location`` header (NVCF serves large results this way)
+* HTTP 429 / 5xx -> exponential backoff with jitter, honouring ``Retry-After``
+* a bounded retry count *and* an overall wall-clock deadline
+
+Schema notes, from checking the live API reference rather than memory:
+
+* Request bodies are verified. ESMFold takes ``{"sequence": str}``; MolMIM takes
+  ``smi``/``algorithm``/``num_molecules``/...; DiffDock takes
+  ``protein``/``ligand``/``ligand_file_type``/...
+* Two *response* schemas are genuinely ambiguous, because the hosted OpenAPI
+  documents an empty 200 body. MolMIM's hosted example returns ``molecules`` as
+  a JSON-encoded *string*, while the self-hosted NIM returns a plain
+  ``generated`` array. DiffDock's self-hosted docs and NVIDIA's own notebooks
+  use ``ligand_positions``/``position_confidence``, but the hosted model card
+  names the outputs ``docked_ligand``/``pose_confidence``. ESMFold's response
+  key is not documented anywhere we could find.
+
+So each parser accepts every documented spelling and records which one it
+actually saw in ``raw_keys``. That value is persisted into ``run_meta.json``,
+which is how the first real run resolves these schemas instead of us guessing.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping, Sequence
+
+import requests
+
+from config import ESMFOLD_ALPHABET, ESMFOLD_MAX_SEQUENCE, Settings
+
+logger = logging.getLogger(__name__)
+
+#: Status codes we retry rather than raise on.
+RETRY_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+#: Response header carrying the async request id. HTTP headers are
+#: case-insensitive and ``requests`` handles that for us, but NVIDIA's own docs
+#: write it both ways, so we also check a few spellings in the body.
+REQID_HEADER = "NVCF-REQID"
+REQID_BODY_KEYS = ("reqId", "req_id", "requestId", "request_id")
+
+
+class BioNeMoError(RuntimeError):
+    """Any failure talking to a BioNeMo endpoint."""
+
+
+class BioNeMoHTTPError(BioNeMoError):
+    """Non-retryable HTTP error, with the response body for diagnosis."""
+
+    def __init__(self, status_code: int, url: str, body: str) -> None:
+        self.status_code = status_code
+        self.url = url
+        self.body = body[:2000]
+        super().__init__(f"HTTP {status_code} from {url}: {self.body}")
+
+
+class BioNeMoTimeout(BioNeMoError):
+    """The overall deadline elapsed while retrying or polling."""
+
+
+# --------------------------------------------------------------------------
+# Result types
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FoldResult:
+    pdb: str
+    per_residue_confidence: list[float]
+    mean_confidence: float
+    elapsed_s: float
+    raw_keys: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class GeneratedMolecule:
+    smiles: str
+    score: float | None = None
+
+
+@dataclass(frozen=True)
+class GenerateResult:
+    molecules: list[GeneratedMolecule]
+    score_type: str | None
+    elapsed_s: float
+    raw_keys: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DockResult:
+    poses: list[str]
+    confidences: list[float]
+    elapsed_s: float
+    status: str | None = None
+    raw_keys: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def best_confidence(self) -> float | None:
+        return max(self.confidences) if self.confidences else None
+
+    @property
+    def best_pose(self) -> str | None:
+        if not self.poses:
+            return None
+        if not self.confidences:
+            return self.poses[0]
+        best = max(range(len(self.confidences)), key=self.confidences.__getitem__)
+        return self.poses[best] if best < len(self.poses) else self.poses[0]
+
+
+# --------------------------------------------------------------------------
+# Transport
+# --------------------------------------------------------------------------
+
+
+def build_headers(settings: Settings) -> dict[str, str]:
+    """Auth + content headers.
+
+    Note: the Python snippets published on build.nvidia.com hardcode the literal
+    string ``"Bearer $NVIDIA_API_KEY"``, which Python never expands. We read the
+    key from the environment via :class:`Settings` instead.
+    """
+    return {
+        "Authorization": f"Bearer {settings.require_api_key()}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "NVCF-POLL-SECONDS": str(settings.poll_seconds),
+    }
+
+
+def _retry_after_seconds(response: requests.Response, attempt: int, base: float) -> float:
+    """Honour ``Retry-After`` when present, else exponential backoff + jitter."""
+    header = response.headers.get("Retry-After")
+    if header:
+        try:
+            return max(0.0, float(header))
+        except ValueError:
+            pass  # could be an HTTP-date; fall through to backoff
+    return (base ** attempt) + random.uniform(0.0, 1.0)
+
+
+def _extract_req_id(response: requests.Response) -> str | None:
+    req_id = response.headers.get(REQID_HEADER)
+    if req_id:
+        return req_id.strip()
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if isinstance(body, Mapping):
+        for key in REQID_BODY_KEYS:
+            value = body.get(key)
+            if value:
+                return str(value).strip()
+    return None
+
+
+def _json_or_error(response: requests.Response) -> Any:
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise BioNeMoError(
+            f"Expected JSON from {response.url} but got "
+            f"{response.headers.get('Content-Type')!r}: {response.text[:500]!r}"
+        ) from exc
+
+
+def invoke(
+    url: str,
+    payload: Mapping[str, Any],
+    settings: Settings,
+    *,
+    session: requests.Session | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[Any, float]:
+    """POST ``payload`` to ``url``, handling retries, 202 polling and 302.
+
+    Returns ``(parsed_json, elapsed_seconds)``. Raises :class:`BioNeMoError`
+    subclasses on failure. ``sleep`` is injectable so tests run instantly.
+    """
+    owns_session = session is None
+    session = session or requests.Session()
+    headers = build_headers(settings)
+    started = time.monotonic()
+    deadline = started + settings.total_deadline
+
+    def remaining() -> float:
+        return deadline - time.monotonic()
+
+    try:
+        response: requests.Response | None = None
+        for attempt in range(settings.max_retries + 1):
+            if remaining() <= 0:
+                raise BioNeMoTimeout(
+                    f"Deadline of {settings.total_deadline}s elapsed before "
+                    f"{url} returned a result."
+                )
+            try:
+                response = session.post(
+                    url,
+                    headers=headers,
+                    json=dict(payload),
+                    timeout=settings.request_timeout,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                if attempt >= settings.max_retries:
+                    raise BioNeMoError(f"Request to {url} failed: {exc}") from exc
+                delay = (settings.backoff_base**attempt) + random.uniform(0.0, 1.0)
+                logger.warning(
+                    "%s on %s (attempt %d/%d); retrying in %.1fs",
+                    type(exc).__name__, url, attempt + 1, settings.max_retries, delay,
+                )
+                sleep(min(delay, max(remaining(), 0.0)))
+                continue
+
+            if response.status_code in RETRY_STATUS:
+                if attempt >= settings.max_retries:
+                    raise BioNeMoHTTPError(response.status_code, url, response.text)
+                delay = _retry_after_seconds(response, attempt, settings.backoff_base)
+                logger.warning(
+                    "HTTP %d from %s (attempt %d/%d); retrying in %.1fs",
+                    response.status_code, url, attempt + 1, settings.max_retries, delay,
+                )
+                sleep(min(delay, max(remaining(), 0.0)))
+                continue
+            break
+
+        if response is None:  # pragma: no cover - loop always assigns or raises
+            raise BioNeMoError(f"No response from {url}")
+
+        result = _resolve(response, settings, session, headers, sleep, deadline)
+        return result, time.monotonic() - started
+    finally:
+        if owns_session:
+            session.close()
+
+
+def _resolve(
+    response: requests.Response,
+    settings: Settings,
+    session: requests.Session,
+    headers: Mapping[str, str],
+    sleep: Callable[[float], None],
+    deadline: float,
+) -> Any:
+    """Turn a POST response into a parsed result, polling or redirecting."""
+    polls = 0
+    # The request id arrives once, on the first 202. Poll responses are also
+    # 202s but carry no NVCF-REQID header, so it has to be remembered rather
+    # than re-read on every iteration.
+    req_id: str | None = None
+    while True:
+        if time.monotonic() > deadline:
+            raise BioNeMoTimeout(
+                f"Deadline elapsed after {polls} status poll(s) for {response.url}."
+            )
+
+        status = response.status_code
+
+        if status == 200:
+            return _json_or_error(response)
+
+        if status in (301, 302, 303, 307, 308):
+            location = response.headers.get("Location")
+            if not location:
+                raise BioNeMoError(
+                    f"HTTP {status} from {response.url} without a Location header."
+                )
+            logger.info("Following HTTP %d redirect for large result.", status)
+            response = session.get(
+                location, headers=dict(headers), timeout=settings.request_timeout,
+                allow_redirects=True,
+            )
+            continue
+
+        if status == 202:
+            req_id = _extract_req_id(response) or req_id
+            if not req_id:
+                raise BioNeMoError(
+                    f"HTTP 202 from {response.url} but no {REQID_HEADER} header "
+                    f"or request-id body field was present."
+                )
+            poll_url = f"{settings.status_url.rstrip('/')}/{req_id}"
+            delay = min(2.0 + polls, 10.0)
+            polls += 1
+            logger.info(
+                "Request accepted (202); polling %s (poll %d) in %.1fs",
+                poll_url, polls, delay,
+            )
+            sleep(min(delay, max(deadline - time.monotonic(), 0.0)))
+            response = session.get(
+                poll_url, headers=dict(headers), timeout=settings.request_timeout,
+                allow_redirects=False,
+            )
+            continue
+
+        if status in RETRY_STATUS:
+            delay = _retry_after_seconds(response, min(polls, 4), settings.backoff_base)
+            polls += 1
+            if polls > settings.max_retries:
+                raise BioNeMoHTTPError(status, response.url, response.text)
+            sleep(min(delay, max(deadline - time.monotonic(), 0.0)))
+            response = session.get(
+                response.url, headers=dict(headers),
+                timeout=settings.request_timeout, allow_redirects=False,
+            )
+            continue
+
+        raise BioNeMoHTTPError(status, response.url, response.text)
+
+
+# --------------------------------------------------------------------------
+# Parsers (pure, unit-tested directly)
+# --------------------------------------------------------------------------
+
+
+def _top_level_keys(payload: Any) -> list[str]:
+    return sorted(payload) if isinstance(payload, Mapping) else []
+
+
+def parse_esmfold_response(payload: Any) -> tuple[str, dict[str, Any]]:
+    """Extract PDB text from an ESMFold response.
+
+    The hosted response key is **not documented** -- the model page says the
+    output is "PDB (text file)" while its snippet calls ``.json()``. We accept
+    every plausible shape and report which one matched.
+    """
+    if isinstance(payload, str):
+        if "ATOM" not in payload:
+            raise BioNeMoError("ESMFold returned a string with no ATOM records.")
+        return payload, {"variant": "bare_string", "keys": []}
+
+    if not isinstance(payload, Mapping):
+        raise BioNeMoError(
+            f"Unexpected ESMFold response type: {type(payload).__name__}"
+        )
+
+    keys = _top_level_keys(payload)
+
+    # list-valued keys first: {"pdbs": ["ATOM ..."]}
+    for key in ("pdbs", "structures", "outputs"):
+        value = payload.get(key)
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and value:
+            first = value[0]
+            if isinstance(first, str) and "ATOM" in first:
+                return first, {"variant": f"{key}[0]", "keys": keys}
+
+    # string-valued keys: {"pdb": "ATOM ..."}
+    for key in ("pdb", "structure", "pdb_string", "output", "result"):
+        value = payload.get(key)
+        if isinstance(value, str) and "ATOM" in value:
+            return value, {"variant": key, "keys": keys}
+
+    # last resort: any string value that looks like a PDB
+    for key, value in payload.items():
+        if isinstance(value, str) and "ATOM" in value and "\n" in value:
+            return value, {"variant": f"scan:{key}", "keys": keys}
+
+    raise BioNeMoError(
+        "Could not find PDB text in the ESMFold response. Top-level keys were: "
+        f"{keys}. Run smoke_test.py --dump-raw and share the shape."
+    )
+
+
+def parse_molmim_response(payload: Any) -> tuple[list[GeneratedMolecule], str | None, dict[str, Any]]:
+    """Extract generated molecules from a MolMIM response.
+
+    Handles all three documented shapes:
+
+    1. hosted: ``{"molecules": "[{\\"sample\\": \\"C\\", \\"score\\": 0.5}]"}``
+       -- a JSON-encoded *string*
+    2. the same already decoded into a list of dicts
+    3. self-hosted NIM: ``{"generated": ["C", "CC"]}`` -- a plain SMILES array
+    """
+    if not isinstance(payload, Mapping):
+        raise BioNeMoError(
+            f"Unexpected MolMIM response type: {type(payload).__name__}"
+        )
+
+    keys = _top_level_keys(payload)
+    score_type = payload.get("score_type")
+    if score_type is not None and not isinstance(score_type, str):
+        score_type = str(score_type)
+
+    raw = payload.get("molecules")
+    variant: str | None = None
+
+    # Shape 1: JSON-encoded string.
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise BioNeMoError(
+                f"MolMIM 'molecules' was a string but not valid JSON: {raw[:200]!r}"
+            ) from exc
+        variant = "molecules:json_string"
+
+    # Shape 2: already a list.
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        variant = variant or "molecules:list"
+        molecules = [m for m in (_coerce_molecule(item) for item in raw) if m]
+        if molecules:
+            return molecules, score_type, {"variant": variant, "keys": keys}
+
+    # Shape 3: self-hosted plain array of SMILES.
+    generated = payload.get("generated")
+    if isinstance(generated, Sequence) and not isinstance(generated, (str, bytes)):
+        molecules = [m for m in (_coerce_molecule(item) for item in generated) if m]
+        if molecules:
+            return molecules, score_type, {"variant": "generated:list", "keys": keys}
+
+    raise BioNeMoError(
+        "Could not find generated molecules in the MolMIM response. Top-level "
+        f"keys were: {keys}. Run smoke_test.py --dump-raw and share the shape."
+    )
+
+
+def _coerce_molecule(item: Any) -> GeneratedMolecule | None:
+    """Turn one MolMIM list entry into a :class:`GeneratedMolecule`."""
+    if isinstance(item, str):
+        return GeneratedMolecule(smiles=item) if item.strip() else None
+
+    if isinstance(item, Mapping):
+        smiles = None
+        for key in ("sample", "smiles", "smi", "molecule"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                smiles = value.strip()
+                break
+        if not smiles:
+            return None
+        score = None
+        for key in ("score", "qed", "value", "property"):
+            value = item.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                score = float(value)
+                break
+        return GeneratedMolecule(smiles=smiles, score=score)
+
+    return None
+
+
+def parse_diffdock_response(payload: Any) -> tuple[list[str], list[float], str | None, dict[str, Any]]:
+    """Extract poses and confidences from a DiffDock response.
+
+    The hosted 200 schema is empty in the published spec, and two different
+    namings are documented. The self-hosted NIM docs and NVIDIA's notebooks use
+    ``ligand_positions`` / ``position_confidence``; the hosted model card lists
+    ``docked_ligand`` / ``pose_confidence``. We read either.
+    """
+    if not isinstance(payload, Mapping):
+        raise BioNeMoError(
+            f"Unexpected DiffDock response type: {type(payload).__name__}"
+        )
+
+    keys = _top_level_keys(payload)
+    status = payload.get("status")
+    status = str(status) if status is not None else None
+
+    # Surface an explicit server-side failure rather than reporting zero poses.
+    if status and status.lower() not in {"success", "ok", "completed", "done"}:
+        details = payload.get("details") or payload.get("detail")
+        if not any(k in payload for k in ("ligand_positions", "docked_ligand")):
+            raise BioNeMoError(
+                f"DiffDock reported status {status!r}: {details!r}"
+            )
+
+    poses: list[str] = []
+    pose_variant = None
+    for key in ("ligand_positions", "docked_ligand", "ligand_poses", "poses"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            poses = [value]
+            pose_variant = f"{key}:string"
+            break
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            poses = [str(v) for v in value if isinstance(v, str) and v.strip()]
+            if poses:
+                pose_variant = f"{key}:list"
+                break
+
+    confidences: list[float] = []
+    conf_variant = None
+    for key in ("position_confidence", "pose_confidence", "confidence", "confidences"):
+        value = payload.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            confidences = [float(value)]
+            conf_variant = f"{key}:scalar"
+            break
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            numeric = [
+                float(v)
+                for v in value
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            if numeric:
+                confidences = numeric
+                conf_variant = f"{key}:list"
+                break
+
+    if not poses:
+        raise BioNeMoError(
+            "Could not find docked poses in the DiffDock response. Top-level "
+            f"keys were: {keys}. Run smoke_test.py --dump-raw and share the shape."
+        )
+
+    raw_keys = {
+        "keys": keys,
+        "pose_variant": pose_variant,
+        "confidence_variant": conf_variant,
+        "n_poses": len(poses),
+        "n_confidences": len(confidences),
+    }
+    return poses, confidences, status, raw_keys
+
+
+# --------------------------------------------------------------------------
+# Stage callables
+# --------------------------------------------------------------------------
+
+
+def validate_sequence(sequence: str) -> str:
+    """Normalise and validate a sequence against the documented ESMFold limits."""
+    cleaned = "".join(sequence.split()).upper()
+    if not cleaned:
+        raise ValueError("Sequence is empty.")
+    if len(cleaned) > ESMFOLD_MAX_SEQUENCE:
+        raise ValueError(
+            f"Sequence is {len(cleaned)} characters; hosted ESMFold accepts at "
+            f"most {ESMFOLD_MAX_SEQUENCE}."
+        )
+    bad = sorted(set(cleaned) - ESMFOLD_ALPHABET)
+    if bad:
+        raise ValueError(
+            f"Sequence contains characters outside the documented ESMFold "
+            f"alphabet: {bad}"
+        )
+    return cleaned
+
+
+def extract_bfactors(pdb_text: str) -> list[float]:
+    """Per-residue confidence from the B-factor column of CA atoms.
+
+    ESMFold writes its per-residue confidence (pLDDT) into the B-factor column,
+    so one value per residue means reading it off the alpha carbons. Columns are
+    fixed-width per the PDB spec: 61-66 is the B-factor, 13-16 the atom name.
+    """
+    values: list[float] = []
+    for line in pdb_text.splitlines():
+        if not line.startswith("ATOM"):
+            continue
+        if line[12:16].strip() != "CA":
+            continue
+        try:
+            values.append(float(line[60:66]))
+        except ValueError:
+            continue
+    return values
+
+
+def fold(
+    sequence: str,
+    settings: Settings,
+    *,
+    session: requests.Session | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> FoldResult:
+    """Predict a structure with hosted ESMFold. Stateless."""
+    cleaned = validate_sequence(sequence)
+    payload, elapsed = invoke(
+        settings.esmfold_url, {"sequence": cleaned}, settings,
+        session=session, sleep=sleep,
+    )
+    pdb, raw_keys = parse_esmfold_response(payload)
+    confidences = extract_bfactors(pdb)
+    mean_conf = sum(confidences) / len(confidences) if confidences else 0.0
+    raw_keys = {**raw_keys, "sequence_length": len(cleaned)}
+    return FoldResult(
+        pdb=pdb,
+        per_residue_confidence=confidences,
+        mean_confidence=mean_conf,
+        elapsed_s=elapsed,
+        raw_keys=raw_keys,
+    )
+
+
+def generate_molecules(
+    smiles: str,
+    settings: Settings,
+    *,
+    num_molecules: int | None = None,
+    session: requests.Session | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> GenerateResult:
+    """Generate analogs around ``smiles`` with hosted MolMIM. Stateless.
+
+    Field names and ranges are the verified hosted request schema.
+    """
+    body = {
+        "smi": smiles,
+        "algorithm": settings.molmim_algorithm,
+        "num_molecules": int(num_molecules or settings.molmim_num_molecules),
+        "property_name": settings.molmim_property,
+        "minimize": bool(settings.molmim_minimize),
+        "min_similarity": float(settings.molmim_min_similarity),
+        "particles": int(settings.molmim_particles),
+        "iterations": int(settings.molmim_iterations),
+    }
+    if settings.molmim_algorithm.lower() == "none":
+        # scaled_radius only applies to plain random sampling.
+        body["scaled_radius"] = float(settings.molmim_scaled_radius)
+
+    payload, elapsed = invoke(
+        settings.molmim_url, body, settings, session=session, sleep=sleep
+    )
+    molecules, score_type, raw_keys = parse_molmim_response(payload)
+    return GenerateResult(
+        molecules=molecules,
+        score_type=score_type,
+        elapsed_s=elapsed,
+        raw_keys=raw_keys,
+    )
+
+
+def dock(
+    protein_pdb: str,
+    ligand_text: str,
+    settings: Settings,
+    *,
+    ligand_file_type: str = "sdf",
+    num_poses: int | None = None,
+    session: requests.Session | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> DockResult:
+    """Dock one ligand into one receptor with hosted DiffDock. Stateless.
+
+    ``protein_pdb`` should already be reduced to ATOM records (see
+    :func:`structure_utils.atom_records_only`), which is what the published
+    example does and which also strips crystal ligands and waters.
+    """
+    if ligand_file_type not in {"sdf", "mol2", "txt"}:
+        raise ValueError(
+            f"ligand_file_type must be sdf, mol2 or txt; got {ligand_file_type!r}"
+        )
+    body = {
+        "protein": protein_pdb,
+        "ligand": ligand_text,
+        "ligand_file_type": ligand_file_type,
+        "num_poses": int(num_poses or settings.dock_num_poses),
+        "time_divisions": int(settings.dock_time_divisions),
+        "steps": int(settings.dock_steps),
+        "save_trajectory": False,
+        "is_staged": False,
+    }
+    payload, elapsed = invoke(
+        settings.diffdock_url, body, settings, session=session, sleep=sleep
+    )
+    poses, confidences, status, raw_keys = parse_diffdock_response(payload)
+    return DockResult(
+        poses=poses,
+        confidences=confidences,
+        elapsed_s=elapsed,
+        status=status,
+        raw_keys=raw_keys,
+    )

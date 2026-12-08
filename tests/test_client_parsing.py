@@ -1,0 +1,436 @@
+"""Response parsing and HTTP behaviour for all three endpoints. No network.
+
+Covers the shapes that are actually ambiguous in NVIDIA's published docs:
+
+* MolMIM returning ``molecules`` as a JSON-encoded **string**
+* MolMIM returning a plain ``generated`` array (self-hosted NIM)
+* DiffDock under both documented namings
+* a 202 -> poll -> 200 sequence
+* 429 and 503 retry then success
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+import responses
+
+import bionemo_client as client
+from bionemo_client import (
+    BioNeMoError,
+    BioNeMoHTTPError,
+    BioNeMoTimeout,
+    parse_diffdock_response,
+    parse_esmfold_response,
+    parse_molmim_response,
+)
+
+PDB_TEXT = (
+    "ATOM      1  N   MET A   1      10.000  10.000  10.000  1.00 85.50           N\n"
+    "ATOM      2  CA  MET A   1      11.000  10.000  10.000  1.00 85.50           C\n"
+    "ATOM      3  CA  LYS A   2      12.000  12.000  10.000  1.00 70.50           C\n"
+    "END\n"
+)
+
+SDF_TEXT = """\
+ligand
+     RDKit          3D
+
+  1  0  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0
+M  END
+$$$$
+"""
+
+
+# --------------------------------------------------------------------------
+# ESMFold
+# --------------------------------------------------------------------------
+
+
+class TestParseEsmfold:
+    def test_pdbs_array(self):
+        pdb, keys = parse_esmfold_response({"pdbs": [PDB_TEXT]})
+        assert pdb == PDB_TEXT
+        assert keys["variant"] == "pdbs[0]"
+
+    def test_single_pdb_string_key(self):
+        pdb, keys = parse_esmfold_response({"pdb": PDB_TEXT})
+        assert pdb == PDB_TEXT
+        assert keys["variant"] == "pdb"
+
+    def test_bare_string_response(self):
+        pdb, keys = parse_esmfold_response(PDB_TEXT)
+        assert pdb == PDB_TEXT
+        assert keys["variant"] == "bare_string"
+
+    def test_unknown_key_is_still_found_by_scanning(self):
+        pdb, keys = parse_esmfold_response({"something_new": PDB_TEXT})
+        assert pdb == PDB_TEXT
+        assert keys["variant"].startswith("scan:")
+
+    def test_raises_with_keys_listed_when_nothing_matches(self):
+        with pytest.raises(BioNeMoError, match="alpha|Top-level keys|could not"):
+            parse_esmfold_response({"alpha": 1, "beta": "no atoms here"})
+
+    def test_string_without_atom_records_is_rejected(self):
+        with pytest.raises(BioNeMoError):
+            parse_esmfold_response("this is not a structure")
+
+
+class TestExtractBfactors:
+    def test_reads_ca_atoms_only(self):
+        values = client.extract_bfactors(PDB_TEXT)
+        assert values == [85.50, 70.50]
+
+    def test_empty_for_no_atoms(self):
+        assert client.extract_bfactors("END\n") == []
+
+
+class TestValidateSequence:
+    def test_strips_whitespace_and_uppercases(self):
+        assert client.validate_sequence(" mk t\nay ") == "MKTAY"
+
+    def test_rejects_too_long(self):
+        with pytest.raises(ValueError, match="at most"):
+            client.validate_sequence("A" * 1025)
+
+    def test_rejects_characters_outside_the_alphabet(self):
+        with pytest.raises(ValueError, match="alphabet"):
+            client.validate_sequence("MKTAYZ1")
+
+    def test_rejects_empty(self):
+        with pytest.raises(ValueError, match="empty"):
+            client.validate_sequence("   ")
+
+
+# --------------------------------------------------------------------------
+# MolMIM
+# --------------------------------------------------------------------------
+
+
+class TestParseMolmim:
+    def test_molecules_as_json_encoded_string(self):
+        """The hosted shape: 'molecules' is a *string* of JSON."""
+        payload = {
+            "molecules": json.dumps(
+                [
+                    {"sample": "CCO", "score": 0.41},
+                    {"sample": "CCCO", "score": 0.52},
+                ]
+            ),
+            "score_type": "QED",
+        }
+        molecules, score_type, keys = parse_molmim_response(payload)
+        assert [m.smiles for m in molecules] == ["CCO", "CCCO"]
+        assert [m.score for m in molecules] == [0.41, 0.52]
+        assert score_type == "QED"
+        assert keys["variant"] == "molecules:json_string"
+
+    def test_molecules_as_already_decoded_list(self):
+        payload = {"molecules": [{"sample": "CCO", "score": 0.4}]}
+        molecules, _, keys = parse_molmim_response(payload)
+        assert molecules[0].smiles == "CCO"
+        assert keys["variant"] == "molecules:list"
+
+    def test_generated_plain_array_self_hosted_shape(self):
+        payload = {"generated": ["CCO", "CCCO"]}
+        molecules, _, keys = parse_molmim_response(payload)
+        assert [m.smiles for m in molecules] == ["CCO", "CCCO"]
+        assert all(m.score is None for m in molecules)
+        assert keys["variant"] == "generated:list"
+
+    def test_score_type_is_carried_through(self):
+        payload = {
+            "molecules": json.dumps([{"sample": "CCO", "score": 0.4}]),
+            "score_type": "tanimoto_similarity",
+        }
+        _, score_type, _ = parse_molmim_response(payload)
+        assert score_type == "tanimoto_similarity"
+
+    def test_alternative_smiles_key_is_accepted(self):
+        payload = {"molecules": [{"smiles": "CCO", "qed": 0.4}]}
+        molecules, _, _ = parse_molmim_response(payload)
+        assert molecules[0].smiles == "CCO"
+        assert molecules[0].score == 0.4
+
+    def test_malformed_json_string_raises(self):
+        with pytest.raises(BioNeMoError, match="not valid JSON"):
+            parse_molmim_response({"molecules": "[{'bad': "})
+
+    def test_missing_molecules_raises_with_keys(self):
+        with pytest.raises(BioNeMoError, match="Top-level keys"):
+            parse_molmim_response({"unexpected": 1})
+
+    def test_blank_entries_are_skipped(self):
+        payload = {"generated": ["CCO", "", "   "]}
+        molecules, _, _ = parse_molmim_response(payload)
+        assert len(molecules) == 1
+
+
+# --------------------------------------------------------------------------
+# DiffDock
+# --------------------------------------------------------------------------
+
+
+class TestParseDiffdock:
+    def test_self_hosted_naming(self):
+        payload = {
+            "status": "success",
+            "ligand_positions": [SDF_TEXT, SDF_TEXT],
+            "position_confidence": [-0.5, 0.8],
+        }
+        poses, confidences, status, keys = parse_diffdock_response(payload)
+        assert len(poses) == 2
+        assert confidences == [-0.5, 0.8]
+        assert status == "success"
+        assert keys["pose_variant"] == "ligand_positions:list"
+        assert keys["confidence_variant"] == "position_confidence:list"
+
+    def test_model_card_naming(self):
+        """The hosted model card names the outputs differently."""
+        payload = {
+            "docked_ligand": [SDF_TEXT],
+            "pose_confidence": [0.42],
+        }
+        poses, confidences, _, keys = parse_diffdock_response(payload)
+        assert len(poses) == 1
+        assert confidences == [0.42]
+        assert keys["pose_variant"] == "docked_ligand:list"
+        assert keys["confidence_variant"] == "pose_confidence:list"
+
+    def test_single_string_pose_and_scalar_confidence(self):
+        payload = {"docked_ligand": SDF_TEXT, "pose_confidence": 0.7}
+        poses, confidences, _, keys = parse_diffdock_response(payload)
+        assert poses == [SDF_TEXT]
+        assert confidences == [0.7]
+        assert keys["pose_variant"] == "docked_ligand:string"
+
+    def test_poses_without_confidences_are_still_returned(self):
+        payload = {"ligand_positions": [SDF_TEXT]}
+        poses, confidences, _, _ = parse_diffdock_response(payload)
+        assert len(poses) == 1
+        assert confidences == []
+
+    def test_failure_status_without_poses_raises(self):
+        payload = {"status": "failed", "details": "bad protein"}
+        with pytest.raises(BioNeMoError, match="bad protein"):
+            parse_diffdock_response(payload)
+
+    def test_missing_poses_raises_with_keys(self):
+        with pytest.raises(BioNeMoError, match="Top-level keys"):
+            parse_diffdock_response({"status": "success"})
+
+    def test_best_pose_tracks_highest_confidence(self):
+        result = client.DockResult(
+            poses=["a", "b", "c"], confidences=[0.1, 0.9, 0.5], elapsed_s=1.0
+        )
+        assert result.best_confidence == 0.9
+        assert result.best_pose == "b"
+
+    def test_best_pose_without_confidences_falls_back_to_first(self):
+        result = client.DockResult(poses=["a"], confidences=[], elapsed_s=1.0)
+        assert result.best_pose == "a"
+        assert result.best_confidence is None
+
+
+# --------------------------------------------------------------------------
+# Transport: auth, polling, retries
+# --------------------------------------------------------------------------
+
+
+class TestHeaders:
+    def test_bearer_token_comes_from_settings_not_a_literal(self, settings):
+        headers = client.build_headers(settings)
+        assert headers["Authorization"] == "Bearer test-key-not-real"
+        # The published snippets hardcode "Bearer $NVIDIA_API_KEY"; we must not.
+        assert "$NVIDIA_API_KEY" not in headers["Authorization"]
+        assert headers["NVCF-POLL-SECONDS"] == str(settings.poll_seconds)
+
+    def test_missing_key_raises_actionable_error(self, settings):
+        with pytest.raises(RuntimeError, match="NVIDIA_API_KEY"):
+            client.build_headers(settings.with_overrides(api_key=None))
+
+
+class TestInvoke:
+    @responses.activate
+    def test_plain_200(self, settings, no_sleep):
+        responses.post(settings.esmfold_url, json={"pdbs": [PDB_TEXT]}, status=200)
+        payload, elapsed = client.invoke(
+            settings.esmfold_url, {"sequence": "MK"}, settings, sleep=no_sleep
+        )
+        assert payload == {"pdbs": [PDB_TEXT]}
+        assert elapsed >= 0.0
+
+    @responses.activate
+    def test_202_then_poll_until_200(self, settings, no_sleep):
+        """The documented async pattern: 202 + NVCF-REQID, then poll /status."""
+        req_id = "abc-123"
+        responses.post(
+            settings.esmfold_url,
+            status=202,
+            headers={"NVCF-REQID": req_id},
+            json={},
+        )
+        poll_url = f"{settings.status_url}/{req_id}"
+        responses.get(poll_url, status=202, json={})
+        responses.get(poll_url, status=200, json={"pdbs": [PDB_TEXT]})
+
+        payload, _ = client.invoke(
+            settings.esmfold_url, {"sequence": "MK"}, settings, sleep=no_sleep
+        )
+        assert payload == {"pdbs": [PDB_TEXT]}
+        # One POST plus two polls.
+        assert len(responses.calls) == 3
+        assert no_sleep.calls  # it waited between polls
+
+    @responses.activate
+    def test_202_with_reqid_in_body_instead_of_header(self, settings, no_sleep):
+        responses.post(settings.esmfold_url, status=202, json={"reqId": "xyz"})
+        responses.get(f"{settings.status_url}/xyz", status=200, json={"pdb": PDB_TEXT})
+        payload, _ = client.invoke(
+            settings.esmfold_url, {"sequence": "MK"}, settings, sleep=no_sleep
+        )
+        assert payload == {"pdb": PDB_TEXT}
+
+    @responses.activate
+    def test_202_without_any_request_id_raises(self, settings, no_sleep):
+        responses.post(settings.esmfold_url, status=202, json={})
+        with pytest.raises(BioNeMoError, match="NVCF-REQID"):
+            client.invoke(
+                settings.esmfold_url, {"sequence": "MK"}, settings, sleep=no_sleep
+            )
+
+    @responses.activate
+    def test_429_is_retried_then_succeeds(self, settings, no_sleep):
+        responses.post(
+            settings.molmim_url, status=429, headers={"Retry-After": "1"}, json={}
+        )
+        responses.post(settings.molmim_url, status=200, json={"generated": ["CCO"]})
+        payload, _ = client.invoke(
+            settings.molmim_url, {"smi": "CCO"}, settings, sleep=no_sleep
+        )
+        assert payload == {"generated": ["CCO"]}
+        assert no_sleep.calls == [1.0]  # honoured Retry-After
+
+    @responses.activate
+    def test_503_is_retried_then_succeeds(self, settings, no_sleep):
+        responses.post(settings.molmim_url, status=503, json={})
+        responses.post(settings.molmim_url, status=200, json={"generated": ["CCO"]})
+        payload, _ = client.invoke(
+            settings.molmim_url, {"smi": "CCO"}, settings, sleep=no_sleep
+        )
+        assert payload == {"generated": ["CCO"]}
+
+    @responses.activate
+    def test_retries_are_bounded_then_raise(self, settings, no_sleep):
+        for _ in range(settings.max_retries + 1):
+            responses.post(settings.molmim_url, status=500, json={})
+        with pytest.raises(BioNeMoHTTPError) as excinfo:
+            client.invoke(
+                settings.molmim_url, {"smi": "CCO"}, settings, sleep=no_sleep
+            )
+        assert excinfo.value.status_code == 500
+
+    @responses.activate
+    def test_400_is_not_retried(self, settings, no_sleep):
+        responses.post(
+            settings.molmim_url, status=422, json={"detail": [{"msg": "bad"}]}
+        )
+        with pytest.raises(BioNeMoHTTPError) as excinfo:
+            client.invoke(
+                settings.molmim_url, {"smi": "x"}, settings, sleep=no_sleep
+            )
+        assert excinfo.value.status_code == 422
+        assert len(responses.calls) == 1  # no retry on a client error
+
+    @responses.activate
+    def test_302_redirect_is_followed(self, settings, no_sleep):
+        """NVCF serves large results via a redirect."""
+        big_url = "https://assets.example.com/result.json"
+        responses.post(
+            settings.diffdock_url, status=302, headers={"Location": big_url}, json={}
+        )
+        responses.get(big_url, status=200, json={"ligand_positions": [SDF_TEXT]})
+        payload, _ = client.invoke(
+            settings.diffdock_url, {"protein": "x"}, settings, sleep=no_sleep
+        )
+        assert payload == {"ligand_positions": [SDF_TEXT]}
+
+    @responses.activate
+    def test_non_json_response_raises_clearly(self, settings, no_sleep):
+        responses.post(
+            settings.esmfold_url, status=200, body="<html>nope</html>",
+            content_type="text/html",
+        )
+        with pytest.raises(BioNeMoError, match="Expected JSON"):
+            client.invoke(
+                settings.esmfold_url, {"sequence": "MK"}, settings, sleep=no_sleep
+            )
+
+    @responses.activate
+    def test_deadline_is_enforced(self, settings, no_sleep):
+        tight = settings.with_overrides(total_deadline=-1.0)
+        responses.post(settings.esmfold_url, status=200, json={})
+        with pytest.raises(BioNeMoTimeout):
+            client.invoke(
+                settings.esmfold_url, {"sequence": "MK"}, tight, sleep=no_sleep
+            )
+
+
+class TestStageCallables:
+    @responses.activate
+    def test_fold_returns_confidences_and_mean(self, settings, no_sleep):
+        responses.post(settings.esmfold_url, json={"pdbs": [PDB_TEXT]}, status=200)
+        result = client.fold("MKT", settings, sleep=no_sleep)
+        assert result.pdb == PDB_TEXT
+        assert result.per_residue_confidence == [85.50, 70.50]
+        assert result.mean_confidence == pytest.approx(78.0)
+
+    @responses.activate
+    def test_generate_sends_the_verified_request_schema(self, settings, no_sleep):
+        responses.post(
+            settings.molmim_url,
+            json={"molecules": json.dumps([{"sample": "CCO", "score": 0.4}])},
+            status=200,
+        )
+        result = client.generate_molecules("CCO", settings, num_molecules=5, sleep=no_sleep)
+        sent = json.loads(responses.calls[0].request.body)
+        assert sent["smi"] == "CCO"
+        assert sent["num_molecules"] == 5
+        assert sent["algorithm"] == "CMA-ES"
+        assert sent["property_name"] == "QED"
+        assert "minimize" in sent and "min_similarity" in sent
+        # scaled_radius only applies to the "none" algorithm.
+        assert "scaled_radius" not in sent
+        assert result.molecules[0].smiles == "CCO"
+
+    @responses.activate
+    def test_generate_includes_scaled_radius_for_random_sampling(self, settings, no_sleep):
+        responses.post(settings.molmim_url, json={"generated": ["CCO"]}, status=200)
+        client.generate_molecules(
+            "CCO", settings.with_overrides(molmim_algorithm="none"), sleep=no_sleep
+        )
+        sent = json.loads(responses.calls[0].request.body)
+        assert "scaled_radius" in sent
+
+    @responses.activate
+    def test_dock_sends_the_verified_request_schema(self, settings, no_sleep):
+        responses.post(
+            settings.diffdock_url,
+            json={"ligand_positions": [SDF_TEXT], "position_confidence": [0.3]},
+            status=200,
+        )
+        result = client.dock(PDB_TEXT, SDF_TEXT, settings, sleep=no_sleep)
+        sent = json.loads(responses.calls[0].request.body)
+        assert sent["ligand_file_type"] == "sdf"
+        assert sent["num_poses"] == settings.dock_num_poses
+        assert sent["steps"] == settings.dock_steps
+        assert sent["time_divisions"] == settings.dock_time_divisions
+        assert sent["save_trajectory"] is False
+        assert result.confidences == [0.3]
+
+    def test_dock_rejects_an_unsupported_ligand_file_type(self, settings):
+        with pytest.raises(ValueError, match="ligand_file_type"):
+            client.dock(PDB_TEXT, "x", settings, ligand_file_type="pdb")

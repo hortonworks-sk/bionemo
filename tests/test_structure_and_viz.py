@@ -1,0 +1,392 @@
+"""Structure handling and visual helper tests. No network."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+from rdkit import Chem
+
+import chem_filters as cf
+import config as cfg
+import structure_utils as su
+import viz
+
+ERLOTINIB = cfg.SEED_SMILES["erlotinib"]
+GEFITINIB = cfg.SEED_SMILES["gefitinib"]
+
+
+# --------------------------------------------------------------------------
+# PDB record surgery
+# --------------------------------------------------------------------------
+
+
+class TestAtomRecords:
+    def test_hetatm_is_removed(self, mini_pdb):
+        result = su.atom_records_only(mini_pdb)
+        assert "HETATM" not in result
+        assert "HOH" not in result
+        assert result.count("ATOM") == 16
+
+    def test_chain_filter(self, mini_pdb):
+        assert "ATOM" in su.atom_records_only(mini_pdb, chain="A")
+        assert su.atom_records_only(mini_pdb, chain="Z").strip() == "END"
+
+    def test_output_is_terminated(self, mini_pdb):
+        assert su.atom_records_only(mini_pdb).rstrip().endswith("END")
+
+
+class TestExtractHetatm:
+    def test_extracts_named_group_only(self, mini_pdb):
+        block = su.extract_hetatm(mini_pdb, "LIG")
+        lines = [l for l in block.splitlines() if l.startswith("HETATM")]
+        assert len(lines) == 2
+        assert all("LIG" in line for line in lines)
+
+    def test_is_case_insensitive(self, mini_pdb):
+        assert su.extract_hetatm(mini_pdb, "lig") == su.extract_hetatm(mini_pdb, "LIG")
+
+    def test_missing_group_returns_empty(self, mini_pdb):
+        assert su.extract_hetatm(mini_pdb, "XYZ") == ""
+
+
+class TestBfactors:
+    def test_ca_only_by_default(self, mini_pdb):
+        assert su.bfactors(mini_pdb) == [85.50, 70.25, 42.00, 55.00]
+
+    def test_mean_matches_manual_average(self, mini_pdb):
+        values = su.bfactors(mini_pdb)
+        assert su.mean_bfactor(mini_pdb) == pytest.approx(sum(values) / len(values))
+
+    def test_mean_of_empty_is_zero(self):
+        assert su.mean_bfactor("END\n") == 0.0
+
+
+class TestSequenceFromFasta:
+    def test_joins_wrapped_lines(self):
+        fasta = ">1M17_1|Chain A|x|y\nMKTAY\nIAKQR\n"
+        assert su.sequence_from_fasta(fasta) == "MKTAYIAKQR"
+
+    def test_stops_at_the_second_record(self):
+        fasta = ">a\nMKT\n>b\nZZZ\n"
+        assert su.sequence_from_fasta(fasta) == "MKT"
+
+
+# --------------------------------------------------------------------------
+# Superposition
+# --------------------------------------------------------------------------
+
+
+class TestSuperposition:
+    def test_self_superposition_is_identity(self, mini_pdb):
+        result = su.ca_superimpose(mini_pdb, mini_pdb)
+        assert result.rmsd == pytest.approx(0.0, abs=1e-6)
+        assert result.n_atoms == 4
+        assert np.allclose(result.rotation, np.eye(3), atol=1e-6)
+
+    def test_translated_copy_recovers_zero_rmsd(self, mini_pdb):
+        """A rigid translation must superimpose perfectly."""
+        shifted = su.transform_pdb(
+            mini_pdb,
+            su.Superposition(
+                rotation=np.eye(3),
+                translation=np.array([5.0, -3.0, 2.0]),
+                rmsd=0.0,
+                n_atoms=0,
+            ),
+        )
+        result = su.ca_superimpose(mini_pdb, shifted)
+        assert result.rmsd == pytest.approx(0.0, abs=1e-4)
+
+    def test_transform_round_trip_restores_coordinates(self, mini_pdb):
+        forward = su.Superposition(
+            rotation=np.eye(3), translation=np.array([1.0, 2.0, 3.0]),
+            rmsd=0.0, n_atoms=0,
+        )
+        moved = su.transform_pdb(mini_pdb, forward)
+        back = su.transform_pdb(
+            moved,
+            su.Superposition(
+                rotation=np.eye(3), translation=np.array([-1.0, -2.0, -3.0]),
+                rmsd=0.0, n_atoms=0,
+            ),
+        )
+        assert su.bfactors(back) == su.bfactors(mini_pdb)
+
+        def coords(pdb: str) -> list[list[float]]:
+            return [
+                [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+                for line in pdb.splitlines()
+                if line.startswith("ATOM")
+            ]
+
+        for before, after in zip(coords(mini_pdb), coords(back)):
+            assert after == pytest.approx(before, abs=1e-3)
+
+    def test_too_few_atoms_raises(self):
+        tiny = (
+            "ATOM      1  CA  MET A   1       0.000   0.000   0.000  1.00 50.00\n"
+            "END\n"
+        )
+        with pytest.raises(ValueError, match="at least 3|No standard"):
+            su.ca_superimpose(tiny, tiny)
+
+    def test_no_residues_raises(self):
+        with pytest.raises(ValueError, match="No standard"):
+            su.ca_superimpose("END\n", "END\n")
+
+    def test_apply_uses_biopython_convention(self):
+        transform = su.Superposition(
+            rotation=np.eye(3), translation=np.array([1.0, 1.0, 1.0]),
+            rmsd=0.0, n_atoms=0,
+        )
+        assert np.allclose(transform.apply(np.array([[0.0, 0.0, 0.0]])), [[1, 1, 1]])
+
+
+# --------------------------------------------------------------------------
+# Ligand geometry and RMSD
+# --------------------------------------------------------------------------
+
+
+class TestLigandGeometry:
+    def test_smiles_to_sdf_produces_3d_coordinates(self):
+        sdf = su.smiles_to_sdf("CCO")
+        mol = Chem.MolFromMolBlock(sdf)
+        assert mol is not None
+        assert mol.GetNumConformers() == 1
+        coords = mol.GetConformer().GetPositions()
+        # A real 3D embedding is not all in one plane.
+        assert np.ptp(coords[:, 2]) > 1e-6
+
+    def test_smiles_to_sdf_is_deterministic(self):
+        assert su.smiles_to_sdf("CCO") == su.smiles_to_sdf("CCO")
+
+    def test_invalid_smiles_raises(self):
+        with pytest.raises(ValueError, match="Could not parse"):
+            su.smiles_to_sdf("not_a_molecule(((")
+
+    def test_centroid_of_sdf(self):
+        sdf = su.smiles_to_sdf("CCO")
+        centroid = su.sdf_centroid(sdf)
+        assert centroid is not None and len(centroid) == 3
+
+
+class TestPoseRmsd:
+    """RMSD must be measured in place, never after re-aligning."""
+
+    def test_identical_pose_scores_zero(self):
+        sdf = su.smiles_to_sdf("CCO")
+        reference = Chem.MolFromMolBlock(sdf, removeHs=True)
+        assert su.pose_rmsd(sdf, reference) == pytest.approx(0.0, abs=1e-6)
+
+    def test_translated_pose_scores_the_translation(self):
+        """A 10 A displacement must report ~10 A, not ~0.
+
+        This is the regression guard for using GetBestRMS (which would
+        superimpose first and wrongly report ~0) instead of CalcRMS.
+        """
+        sdf = su.smiles_to_sdf("CCO")
+        reference = Chem.MolFromMolBlock(sdf, removeHs=True)
+        moved_sdf = su.transform_sdf(
+            sdf,
+            su.Superposition(
+                rotation=np.eye(3), translation=np.array([10.0, 0.0, 0.0]),
+                rmsd=0.0, n_atoms=0,
+            ),
+        )
+        value = su.pose_rmsd(moved_sdf, reference)
+        assert value == pytest.approx(10.0, abs=0.01)
+
+    def test_mismatched_molecules_return_none(self):
+        reference = Chem.MolFromMolBlock(su.smiles_to_sdf("CCO"), removeHs=True)
+        assert su.pose_rmsd(su.smiles_to_sdf("c1ccccc1"), reference) is None
+
+    def test_garbage_input_returns_none(self):
+        reference = Chem.MolFromMolBlock(su.smiles_to_sdf("CCO"), removeHs=True)
+        assert su.pose_rmsd("not an sdf", reference) is None
+
+    def test_ligand_from_pdb_block_applies_bond_orders(self):
+        """A PDB block carries no bond orders; the template restores them."""
+        mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+        from rdkit.Chem import AllChem
+
+        AllChem.EmbedMolecule(mol, randomSeed=1)
+        pdb_block = Chem.MolToPDBBlock(mol)
+        rebuilt = su.ligand_from_pdb_block(pdb_block, "CCO")
+        assert rebuilt is not None
+        assert rebuilt.GetNumAtoms() == 3  # heavy atoms only
+
+    def test_empty_block_returns_none(self):
+        assert su.ligand_from_pdb_block("", "CCO") is None
+
+    def test_pose_rmsd_to_crystal_wrapper(self):
+        mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+        from rdkit.Chem import AllChem
+
+        AllChem.EmbedMolecule(mol, randomSeed=1)
+        pdb_block = Chem.MolToPDBBlock(mol)
+        sdf = Chem.MolToMolBlock(Chem.RemoveHs(mol))
+        value = su.pose_rmsd_to_crystal(sdf, pdb_block, "CCO")
+        assert value == pytest.approx(0.0, abs=1e-3)
+
+
+# --------------------------------------------------------------------------
+# MCS highlighting
+# --------------------------------------------------------------------------
+
+
+class TestMcsHighlight:
+    def test_identical_molecules_have_no_differing_atoms(self):
+        assert viz.mcs_highlight_atoms(ERLOTINIB, ERLOTINIB) == []
+
+    def test_related_drugs_differ_in_some_but_not_all_atoms(self):
+        differing = viz.mcs_highlight_atoms(ERLOTINIB, GEFITINIB)
+        total = Chem.MolFromSmiles(GEFITINIB).GetNumAtoms()
+        assert 0 < len(differing) < total
+
+    def test_returned_indices_are_valid_atom_indices(self):
+        differing = viz.mcs_highlight_atoms(ERLOTINIB, GEFITINIB)
+        total = Chem.MolFromSmiles(GEFITINIB).GetNumAtoms()
+        assert all(0 <= i < total for i in differing)
+        assert len(set(differing)) == len(differing)
+
+    def test_substituent_addition_highlights_only_the_new_atoms(self):
+        """Toluene vs benzene: exactly the added methyl carbon differs."""
+        differing = viz.mcs_highlight_atoms("c1ccccc1", "Cc1ccccc1")
+        assert len(differing) == 1
+        mol = Chem.MolFromSmiles("Cc1ccccc1")
+        assert mol.GetAtomWithIdx(differing[0]).GetSymbol() == "C"
+        assert not mol.GetAtomWithIdx(differing[0]).GetIsAromatic()
+
+    def test_unrelated_molecules_highlight_everything_or_nearly(self):
+        differing = viz.mcs_highlight_atoms("CCO", "c1ccc2ccccc2c1")
+        total = Chem.MolFromSmiles("c1ccc2ccccc2c1").GetNumAtoms()
+        assert len(differing) >= total - 2
+
+    def test_invalid_analog_returns_empty(self):
+        assert viz.mcs_highlight_atoms(ERLOTINIB, "bad(((") == []
+
+    def test_invalid_seed_highlights_whole_analog(self):
+        differing = viz.mcs_highlight_atoms("bad(((", "CCO")
+        assert len(differing) == Chem.MolFromSmiles("CCO").GetNumAtoms()
+
+
+# --------------------------------------------------------------------------
+# Figures and small components
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sample_frame() -> pd.DataFrame:
+    records = [
+        {"smiles": ERLOTINIB, "seed_name": "erlotinib", "score": 0.6},
+        {"smiles": GEFITINIB, "seed_name": "gefitinib", "score": 0.5},
+        {"smiles": "CCOc1ccccc1", "seed_name": "erlotinib", "score": 0.3},
+        {"smiles": "C" * 40, "seed_name": "erlotinib", "score": 0.1},
+    ]
+    df, counts = cf.profile_molecules(records, cfg.SEED_SMILES)
+    return df
+
+
+class TestFigures:
+    @pytest.mark.parametrize("dark", [False, True])
+    def test_every_chart_builds_in_both_modes(self, sample_frame, dark):
+        assert viz.score_histogram([0.1, 0.4, 0.5], dark=dark).data
+        assert viz.similarity_qed_scatter(sample_frame, dark=dark) is not None
+        assert viz.funnel_chart(
+            [("Generated", 10), ("Unique", 8), ("Valid", 7), ("Drug-like", 4)],
+            dark=dark,
+        ).data
+        assert viz.mw_logp_scatter(sample_frame, dark=dark) is not None
+        assert viz.confidence_bar([0.2, 0.9], dark=dark, selected=1).data
+        assert viz.stage_timing_bar({"Fold": 2.0, "Dock": 30.0}, dark=dark).data
+
+    def test_charts_handle_empty_frames(self):
+        empty = pd.DataFrame(
+            columns=["similarity_to_seed", "qed", "seed_name", "smiles", "mw", "logp",
+                     "lipinski_violations", "is_seed", "receptor", "best_confidence"]
+        )
+        assert viz.similarity_qed_scatter(empty) is not None
+        assert viz.mw_logp_scatter(empty) is not None
+        assert viz.shortlist_scatter(empty) is not None
+        assert viz.confidence_bar([]) is not None
+
+    def test_shortlist_scatter_marks_receptors(self):
+        df = pd.DataFrame(
+            {
+                "best_confidence": [0.5, -0.2],
+                "qed": [0.7, 0.4],
+                "smiles": ["CCO", "CC"],
+                "receptor": ["experimental", "esmfold"],
+                "rank": [1, 2],
+            }
+        )
+        figure = viz.shortlist_scatter(df)
+        names = {trace.name for trace in figure.data if trace.name}
+        assert {"experimental", "esmfold"} <= names
+
+    def test_mw_logp_scatter_draws_the_lipinski_zone(self, sample_frame):
+        figure = viz.mw_logp_scatter(sample_frame)
+        assert figure.layout.shapes
+        assert figure.layout.shapes[0].x1 == 500.0
+
+
+class TestPalette:
+    def test_light_and_dark_differ_and_are_complete(self):
+        light, dark = viz.palette(False), viz.palette(True)
+        assert light.surface != dark.surface
+        assert light.series != dark.series
+        # Scatter forms use at most three slots, the all-pairs validated cap.
+        assert len(light.series) == 3 and len(dark.series) == 3
+
+    def test_ordinal_ramp_is_contrast_safe_length(self):
+        assert len(viz.palette(False).ordinal) == 4
+
+
+class TestDrawing:
+    def test_svg_is_produced_and_highlight_is_accepted(self):
+        svg = viz.mol_to_svg(ERLOTINIB, highlight_atoms=[0, 1, 2])
+        assert "<svg" in svg and "</svg>" in svg
+
+    def test_svg_for_invalid_smiles_is_a_blank_placeholder(self):
+        assert "<svg" in viz.mol_to_svg("bad(((")
+
+    def test_png_data_uri(self):
+        uri = viz.mol_to_png_data_uri(ERLOTINIB)
+        assert uri.startswith("data:image/png;base64,")
+        assert len(uri) > 200
+
+    def test_png_for_invalid_smiles_is_empty(self):
+        assert viz.mol_to_png_data_uri("bad(((") == ""
+
+
+class TestConfidenceScale:
+    def test_fraction_scale_is_detected(self):
+        assert viz.confidence_scale([0.3, 0.95]) == (0.0, 1.0)
+
+    def test_percent_scale_is_detected(self):
+        assert viz.confidence_scale([30.0, 95.0]) == (0.0, 100.0)
+
+    def test_empty_defaults_to_percent(self):
+        assert viz.confidence_scale([]) == (0.0, 100.0)
+
+
+class TestHtmlComponents:
+    def test_legend_lists_every_band(self):
+        html = viz.confidence_legend_html()
+        for _, label in viz.CONFIDENCE_BANDS:
+            assert label in html
+
+    def test_pass_fail_pairs_colour_with_a_glyph_and_label(self):
+        """Meaning must never rest on colour alone."""
+        passed = viz.pass_fail_html(True, "MW")
+        failed = viz.pass_fail_html(False, "MW")
+        assert "✓" in passed and "MW" in passed
+        assert "✗" in failed and "MW" in failed
+        assert passed != failed
+
+    def test_viewers_render_html(self, mini_pdb):
+        structure = su.atom_records_only(mini_pdb)
+        assert "<div" in viz.view_structure_confidence(structure, [85.0, 70.0])
+        assert "<div" in viz.view_overlay(structure, structure)
+        assert "<div" in viz.view_complex(structure, su.smiles_to_sdf("CCO"))

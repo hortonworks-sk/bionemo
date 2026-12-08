@@ -1,0 +1,213 @@
+#!/usr/bin/env python
+"""Validate an NVIDIA_API_KEY against all three hosted BioNeMo endpoints.
+
+Run this before a demo. It makes the smallest useful call to each endpoint and
+prints pass/fail per endpoint, so a key, quota or endpoint-path problem shows up
+in about a minute rather than in front of an audience.
+
+    python smoke_test.py
+    python smoke_test.py --dump-raw      # also save raw JSON for schema checks
+    python smoke_test.py --only esmfold
+
+``--dump-raw`` matters: two of the three hosted response schemas are not
+documented (see bionemo_client). Saving the raw responses is how we replace the
+defensive parsers with verified ones.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import bionemo_client as client
+import config as cfg
+import structure_utils as su
+from config import Settings
+
+#: A short peptide, deliberately tiny so the fold call is quick and cheap.
+TINY_SEQUENCE = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"
+
+#: Caffeine, the molecule NVIDIA's own MolMIM examples use.
+TINY_SMILES = "CN1C=NC2=C1C(=O)N(C(=O)N2C)C"
+
+PASS = "PASS"
+FAIL = "FAIL"
+
+
+def _line(name: str, status: str, detail: str, elapsed: float | None = None) -> str:
+    timing = f"  [{elapsed:5.1f}s]" if elapsed is not None else "  [    -]"
+    return f"  {status:4}  {name:10}{timing}  {detail}"
+
+
+def _dump(path: Path, name: str, payload: object) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    target = path / f"{name}.json"
+    target.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    print(f"        raw response -> {target}")
+
+
+def check_esmfold(settings: Settings, dump_dir: Path | None) -> bool:
+    name = "esmfold"
+    try:
+        payload, elapsed = client.invoke(
+            settings.esmfold_url, {"sequence": TINY_SEQUENCE}, settings
+        )
+        if dump_dir:
+            _dump(dump_dir, name, payload)
+        pdb, raw_keys = client.parse_esmfold_response(payload)
+        confidences = client.extract_bfactors(pdb)
+        mean = sum(confidences) / len(confidences) if confidences else 0.0
+        print(
+            _line(
+                name, PASS,
+                f"{len(confidences)} residues, mean B-factor {mean:.1f}, "
+                f"response shape {raw_keys.get('variant')!r}",
+                elapsed,
+            )
+        )
+        return True
+    except Exception as exc:
+        print(_line(name, FAIL, f"{type(exc).__name__}: {exc}"))
+        return False
+
+
+def check_molmim(settings: Settings, dump_dir: Path | None) -> bool:
+    name = "molmim"
+    body = {
+        "smi": TINY_SMILES,
+        "algorithm": "CMA-ES",
+        "num_molecules": 3,
+        "property_name": "QED",
+        "minimize": False,
+        "min_similarity": 0.4,
+        "particles": 8,
+        "iterations": 2,
+    }
+    try:
+        payload, elapsed = client.invoke(settings.molmim_url, body, settings)
+        if dump_dir:
+            _dump(dump_dir, name, payload)
+        molecules, score_type, raw_keys = client.parse_molmim_response(payload)
+        print(
+            _line(
+                name, PASS,
+                f"{len(molecules)} molecules, score_type {score_type!r}, "
+                f"response shape {raw_keys.get('variant')!r}",
+                elapsed,
+            )
+        )
+        return True
+    except Exception as exc:
+        print(_line(name, FAIL, f"{type(exc).__name__}: {exc}"))
+        return False
+
+
+def check_diffdock(settings: Settings, dump_dir: Path | None) -> bool:
+    name = "diffdock"
+    pdb_path = Path(settings.data_dir) / f"{cfg.TARGET_PDB_ID}.pdb"
+    try:
+        if pdb_path.exists():
+            protein = su.atom_records_only(
+                pdb_path.read_text(encoding="utf-8"), cfg.TARGET_CHAIN
+            )
+        else:
+            import pipeline
+
+            protein = su.atom_records_only(
+                pipeline.fetch_target_pdb(cfg.TARGET_PDB_ID), cfg.TARGET_CHAIN
+            )
+        ligand = su.smiles_to_sdf(TINY_SMILES)
+
+        body = {
+            "protein": protein,
+            "ligand": ligand,
+            "ligand_file_type": "sdf",
+            "num_poses": 1,
+            "time_divisions": 20,
+            "steps": 18,
+            "save_trajectory": False,
+            "is_staged": False,
+        }
+        payload, elapsed = client.invoke(settings.diffdock_url, body, settings)
+        if dump_dir:
+            _dump(dump_dir, name, payload)
+        poses, confidences, status, raw_keys = client.parse_diffdock_response(payload)
+        print(
+            _line(
+                name, PASS,
+                f"{len(poses)} pose(s), {len(confidences)} confidence(s), "
+                f"status {status!r}, fields "
+                f"{raw_keys.get('pose_variant')!r}/{raw_keys.get('confidence_variant')!r}",
+                elapsed,
+            )
+        )
+        return True
+    except Exception as exc:
+        print(_line(name, FAIL, f"{type(exc).__name__}: {exc}"))
+        return False
+
+
+CHECKS = {
+    "esmfold": check_esmfold,
+    "molmim": check_molmim,
+    "diffdock": check_diffdock,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Validate NVIDIA_API_KEY against the hosted BioNeMo endpoints."
+    )
+    parser.add_argument(
+        "--only",
+        choices=sorted(CHECKS),
+        action="append",
+        help="Check only this endpoint (repeatable).",
+    )
+    parser.add_argument(
+        "--dump-raw",
+        action="store_true",
+        help="Save each raw JSON response under results/raw/ for schema checks.",
+    )
+    args = parser.parse_args(argv)
+
+    settings = Settings.from_env()
+
+    print()
+    print("BioNeMo hosted endpoint smoke test")
+    print("-" * 72)
+    try:
+        settings.require_api_key()
+    except RuntimeError as exc:
+        print(f"  {FAIL}  {exc}")
+        return 2
+    print(f"  key:  set ({len(settings.api_key or '')} chars, value never printed)")
+    print(f"  base: {settings.base_url}")
+    print("-" * 72)
+
+    dump_dir = settings.results_dir / "raw" if args.dump_raw else None
+    selected = args.only or sorted(CHECKS)
+
+    started = time.monotonic()
+    results = {name: CHECKS[name](settings, dump_dir) for name in selected}
+    elapsed = time.monotonic() - started
+
+    print("-" * 72)
+    passed = sum(1 for ok in results.values() if ok)
+    print(f"  {passed}/{len(results)} endpoints reachable in {elapsed:.1f}s")
+    failed = [name for name, ok in results.items() if not ok]
+    if failed:
+        print(f"  failing: {', '.join(failed)}")
+        print()
+        print("  Common causes: key not entitled to that model, free-tier credits")
+        print("  exhausted, or the endpoint path moved. Override a path with the")
+        print("  ESMFOLD_PATH / MOLMIM_PATH / DIFFDOCK_PATH env vars.")
+    print()
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

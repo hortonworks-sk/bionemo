@@ -1,0 +1,27 @@
+# Cloudera AI (CAI) BioNeMo virtual screening demo
+# CPU-only; Python 3.10+. No GPU or local NIM container required.
+
+# --- HTTP / data ---
+requests>=2.31
+pandas>=2.0
+pyarrow>=14.0          # parquet, incl. list<string> columns for pose SDFs
+numpy>=1.24
+
+# --- cheminformatics ---
+rdkit>=2023.9          # official PyPI wheels; CPU-only
+biopython>=1.81        # Bio.PDB: parsing, Superimposer, RMSD
+
+# --- app / visuals ---
+streamlit>=1.50        # needs st.column_config.ImageColumn and width="stretch"
+plotly>=5.18
+py3Dmol>=2.0           # viz._view_html() handles both 2.x and 3.x HTML extraction
+Pillow>=10.0           # RDKit PNG thumbnails
+
+# --- optional 3D viewer (set VIEWER=molstar to use) ---
+# Last release Jan 2024, sdist-only. Install deliberately, not by default:
+#   pip install streamlit-molstar
+# streamlit-molstar>=0.4.21
+
+# --- tests (offline) ---
+pytest>=7.4
+responses>=0.24        # mock HTTP for 202-polling and retry tests

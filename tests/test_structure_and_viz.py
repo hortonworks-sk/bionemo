@@ -325,6 +325,41 @@ class TestFigures:
         names = {trace.name for trace in figure.data if trace.name}
         assert {"experimental", "esmfold"} <= names
 
+    def test_shortlist_scatter_survives_all_null_confidences(self):
+        """DiffDock may return poses with no recognised confidence field.
+
+        That makes the column all-null with object dtype, which breaks min/max
+        and nlargest; the chart must degrade to a message instead of raising.
+        """
+        df = pd.DataFrame(
+            {
+                "best_confidence": [None, None],
+                "qed": [0.4, 0.5],
+                "smiles": ["CCO", "CC"],
+                "receptor": ["experimental", "esmfold"],
+                "rank": [1, 2],
+            }
+        )
+        figure = viz.shortlist_scatter(df)
+        assert figure is not None
+        assert figure.layout.annotations  # explains why it is empty
+
+    def test_shortlist_scatter_plots_the_rows_that_do_have_confidence(self):
+        df = pd.DataFrame(
+            {
+                "best_confidence": [0.5, None],
+                "qed": [0.7, 0.4],
+                "smiles": ["CCO", "CC"],
+                "receptor": ["experimental", "experimental"],
+                "rank": [1, 2],
+            }
+        )
+        figure = viz.shortlist_scatter(df)
+        plotted = sum(
+            len(trace.x) for trace in figure.data if trace.mode == "markers"
+        )
+        assert plotted == 1
+
     def test_mw_logp_scatter_draws_the_lipinski_zone(self, sample_frame):
         figure = viz.mw_logp_scatter(sample_frame)
         assert figure.layout.shapes

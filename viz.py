@@ -441,6 +441,21 @@ def shortlist_scatter(
     if df.empty:
         return _layout(fig, pal)
 
+    # If DiffDock returned poses but no recognised confidence field, the column
+    # arrives all-null with object dtype, which breaks both min/max and
+    # nlargest. Coerce and drop the unplottable rows rather than crashing.
+    df = df.copy()
+    df["best_confidence"] = pd.to_numeric(df["best_confidence"], errors="coerce")
+    df["qed"] = pd.to_numeric(df["qed"], errors="coerce")
+    df = df.dropna(subset=["best_confidence", "qed"])
+    if df.empty:
+        fig.add_annotation(
+            text="No pose confidences available to plot",
+            showarrow=False,
+            font=dict(color=pal.text_secondary, size=12),
+        )
+        return _layout(fig, pal)
+
     x_min = min(float(df["best_confidence"].min()) - 0.3, confidence_threshold - 0.3)
     x_max = float(df["best_confidence"].max()) + 0.3
     y_min = max(min(float(df["qed"].min()) - 0.05, qed_threshold - 0.05), 0.0)

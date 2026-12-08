@@ -200,14 +200,12 @@ def render_header(run: pipeline.CachedRun, dark: bool) -> None:
     st.markdown(pipeline_strip(run, dark), unsafe_allow_html=True)
 
     total = run.total_time
+    # A present-but-null "funnel" key would make .get(...) chain onto None.
+    funnel = run.meta.get("funnel") or {}
     columns = st.columns(4)
     columns[0].metric("Total pipeline time", f"{total:.1f}s" if total else "—")
-    columns[1].metric(
-        "Molecules generated", int(run.meta.get("funnel", {}).get("generated", 0) or 0)
-    )
-    columns[2].metric(
-        "Drug-like", int(run.meta.get("funnel", {}).get("drug_like", 0) or 0)
-    )
+    columns[1].metric("Molecules generated", int(funnel.get("generated", 0) or 0))
+    columns[2].metric("Drug-like", int(funnel.get("drug_like", 0) or 0))
     columns[3].metric(
         "Ranked hits", 0 if run.hits is None else len(run.hits)
     )
@@ -432,7 +430,13 @@ def tab_generate(run: pipeline.CachedRun, dark: bool) -> None:
         st.info("No generated molecules cached yet.")
         return
 
-    analogs = generated[generated.get("source", "molmim") == "molmim"]
+    # DataFrame.get returns a scalar default when the column is absent, and
+    # indexing with that scalar would raise, so branch on the column instead.
+    analogs = (
+        generated[generated["source"] == "molmim"]
+        if "source" in generated.columns
+        else generated
+    )
     seeds_present = sorted(
         s for s in generated["seed_name"].dropna().unique() if s in cfg.SEED_SMILES
     )

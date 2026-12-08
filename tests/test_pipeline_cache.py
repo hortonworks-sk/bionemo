@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pytest
 import responses
 
 import chem_filters as cf
@@ -186,6 +187,84 @@ class TestStageDock:
             {"experimental": mini_pdb}, pd.DataFrame(columns=["smiles"]), settings
         )
         assert rows == []
+
+
+class TestFoldFailureIsNonFatal:
+    """A dead ESMFold must not cost us stages 2-5.
+
+    ESMFold returned 404 "not found for account" on a key that MolMIM accepted,
+    so this is a real operating condition, not a hypothetical. The run has to
+    degrade to the experimental receptor rather than abort.
+    """
+
+    @responses.activate
+    def test_run_completes_without_esmfold(self, settings, mini_pdb, monkeypatch):
+        responses.get(
+            cfg.RCSB_FASTA_URL.format(pdb_id=cfg.TARGET_PDB_ID),
+            body=">1M17_1|Chain A\nMKTG\n",
+            status=200,
+        )
+        responses.get(
+            cfg.RCSB_PDB_URL.format(pdb_id=cfg.TARGET_PDB_ID),
+            body=mini_pdb,
+            status=200,
+        )
+        # ESMFold: entitlement failure, exactly as observed live.
+        responses.post(
+            settings.esmfold_url,
+            json={"status": 404, "title": "Not Found", "detail": "Function ...: Not found for account ..."},
+            status=404,
+        )
+        responses.post(
+            settings.molmim_url,
+            json={"molecules": json.dumps([{"sample": "CCO", "score": 0.5}])},
+            status=200,
+        )
+        responses.post(
+            settings.diffdock_url,
+            json={"ligand_positions": [SDF_TEXT], "position_confidence": [0.4]},
+            status=200,
+        )
+
+        report = pipeline.run_pipeline(
+            settings.with_overrides(dock_top_n=1), progress=lambda *a: None
+        )
+
+        # The run finished and produced hits despite stage 1 failing.
+        assert not report.hits.empty
+        assert len(report.filtered) > 0
+        assert report.meta["fold_available"] is False
+        assert report.meta["mean_confidence"] is None
+        assert any("ESMFold unavailable" in e for e in report.errors)
+        # Only the experimental receptor was used.
+        assert set(report.hits["receptor"]) == {cfg.RECEPTOR_EXPERIMENTAL}
+        # No predicted structure was cached, but the experimental one was.
+        store = pipeline.RunStore(settings.results_dir)
+        assert store.read_text(store.ESMFOLD_PDB) is None
+        assert store.read_text(store.TARGET_PDB) is not None
+
+    @responses.activate
+    def test_no_receptor_at_all_is_a_clear_error(self, settings, mini_pdb):
+        responses.get(
+            cfg.RCSB_FASTA_URL.format(pdb_id=cfg.TARGET_PDB_ID),
+            body=">x\nMKTG\n", status=200,
+        )
+        responses.get(
+            cfg.RCSB_PDB_URL.format(pdb_id=cfg.TARGET_PDB_ID),
+            body=mini_pdb, status=200,
+        )
+        responses.post(settings.esmfold_url, json={}, status=404)
+        responses.post(
+            settings.molmim_url, json={"generated": ["CCO"]}, status=200
+        )
+        # Asking for only the esmfold receptor, which the failure removed.
+        with pytest.raises(RuntimeError, match="No receptor is available"):
+            pipeline.run_pipeline(
+                settings.with_overrides(
+                    dock_receptors=(cfg.RECEPTOR_ESMFOLD,), dock_top_n=1
+                ),
+                progress=lambda *a: None,
+            )
 
 
 class TestStageRank:

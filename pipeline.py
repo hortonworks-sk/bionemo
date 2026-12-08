@@ -498,15 +498,31 @@ def run_pipeline(
         timings["Fetch"] = time.monotonic() - t0
 
         # -- stage 1: fold ----------------------------------------------
+        # Folding is not allowed to sink the run. If ESMFold is unreachable or
+        # the account is not entitled to it, stages 2-5 are still perfectly
+        # demonstrable against the experimental structure, so record the failure
+        # and carry on with a degraded run rather than losing everything.
         progress("Fold", 0.2, f"ESMFold: {len(sequence)} residues")
-        fold_result = stage_fold(sequence, settings, session=session)
-        store.write_text(RunStore.ESMFOLD_PDB, fold_result.pdb)
-        timings["Fold"] = fold_result.elapsed_s
-        raw_keys["esmfold"] = fold_result.raw_keys
-        progress(
-            "Fold", 1.0,
-            f"mean confidence {fold_result.mean_confidence:.1f}",
-        )
+        fold_result: client.FoldResult | None = None
+        try:
+            fold_result = stage_fold(sequence, settings, session=session)
+        except (client.BioNeMoError, ValueError) as exc:
+            errors.append(
+                f"ESMFold unavailable, so this run has no predicted structure "
+                f"({exc}). The Fold tab falls back to the experimental "
+                f"{cfg.TARGET_PDB_ID} structure and docking uses the "
+                f"experimental receptor only."
+            )
+            raw_keys["esmfold"] = {"error": str(exc)}
+            progress("Fold", 1.0, "ESMFold unavailable; continuing")
+        else:
+            store.write_text(RunStore.ESMFOLD_PDB, fold_result.pdb)
+            timings["Fold"] = fold_result.elapsed_s
+            raw_keys["esmfold"] = fold_result.raw_keys
+            progress(
+                "Fold", 1.0,
+                f"mean confidence {fold_result.mean_confidence:.1f}",
+            )
 
         # -- stage 2: generate ------------------------------------------
         if do_generate:
@@ -545,7 +561,7 @@ def run_pipeline(
                 receptors[cfg.RECEPTOR_EXPERIMENTAL] = su.atom_records_only(
                     experimental_pdb, cfg.TARGET_CHAIN
                 )
-            if cfg.RECEPTOR_ESMFOLD in settings.dock_receptors:
+            if cfg.RECEPTOR_ESMFOLD in settings.dock_receptors and fold_result:
                 receptors[cfg.RECEPTOR_ESMFOLD] = su.atom_records_only(fold_result.pdb)
                 # Poses docked into the predicted model live in its own frame;
                 # record the transform so they can be compared with the crystal.
@@ -555,6 +571,12 @@ def run_pipeline(
                     )
                 except ValueError as exc:
                     errors.append(f"Could not superimpose ESMFold onto crystal: {exc}")
+
+            if not receptors:
+                raise RuntimeError(
+                    "No receptor is available to dock into. Enable the "
+                    "experimental receptor with --receptors experimental."
+                )
 
             selected = cf.select_for_docking(kept, settings.dock_top_n)
             t0 = time.monotonic()
@@ -595,7 +617,8 @@ def run_pipeline(
         "params": settings.public_params(),
         "funnel": counts.as_dict(),
         "sequence_length": len(sequence),
-        "mean_confidence": fold_result.mean_confidence,
+        "mean_confidence": fold_result.mean_confidence if fold_result else None,
+        "fold_available": fold_result is not None,
         "observed_response_schemas": raw_keys,
         "versions": _versions(),
         "errors": errors,

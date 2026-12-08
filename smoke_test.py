@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 import time
 from pathlib import Path
@@ -189,7 +190,19 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Save each raw JSON response under results/raw/ for schema checks.",
     )
+    parser.add_argument(
+        "--verbose", "-v",
+        action="store_true",
+        help="Log HTTP retries and response bodies as they happen.",
+    )
     args = parser.parse_args(argv)
+
+    # Retry warnings reach stderr via logging's last-resort handler even without
+    # this; -v adds INFO (202 polling, redirects) and a readable format.
+    logging.basicConfig(
+        level=logging.INFO if args.verbose else logging.WARNING,
+        format="  %(levelname)-7s %(message)s",
+    )
 
     settings = Settings.from_env()
 

@@ -346,7 +346,37 @@ def tab_fold(run: pipeline.CachedRun, settings: Settings, dark: bool, viewer: st
     )
 
     if not run.esmfold_pdb:
-        st.info("No predicted structure cached yet. Run the pipeline to populate this tab.")
+        # ESMFold may be unreachable or the account unentitled. The stage is
+        # non-fatal in the pipeline, so show the experimental structure here
+        # rather than an empty tab: the rest of the demo is unaffected.
+        if run.experimental_pdb:
+            st.warning(
+                "**No ESMFold prediction in this run.** Showing the "
+                f"experimental {cfg.TARGET_PDB_ID} structure instead, coloured "
+                "by crystallographic B-factor (which measures atomic "
+                "displacement, **not** prediction confidence). See the run "
+                "warnings above for why folding was skipped."
+            )
+            experimental = su.atom_records_only(run.experimental_pdb, cfg.TARGET_CHAIN)
+            values = su.bfactors(experimental)
+            columns = st.columns(3)
+            columns[0].metric("Source", f"RCSB {cfg.TARGET_PDB_ID}")
+            columns[1].metric("Residues", len(values))
+            columns[2].metric(
+                "Mean B-factor",
+                f"{sum(values) / len(values):.1f}" if values else "—",
+            )
+            show_structure(
+                viz.view_structure_confidence(experimental, values, dark=dark),
+                height=520,
+                molstar_pdb=experimental,
+                viewer=viewer,
+            )
+        else:
+            st.info(
+                "No predicted structure cached yet. Run the pipeline to "
+                "populate this tab."
+            )
         return
 
     confidences = su.bfactors(run.esmfold_pdb)

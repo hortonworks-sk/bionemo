@@ -167,10 +167,13 @@ class Settings:
 
     # --- HTTP behaviour ---------------------------------------------------
     request_timeout: float = 120.0
-    #: Asks NVCF to hold the connection open this long while the job runs,
-    #: rather than returning 202 immediately. See :attr:`http_timeout` -- the
-    #: socket timeout must exceed this or we hang up on our own request.
-    poll_seconds: int = 300
+    #: How long NVCF should hold the connection open before handing back a
+    #: 202 and a request id. Deliberately short: asking for a long hold makes
+    #: the gateway block and then answer 504 with an empty body, which tells us
+    #: nothing. A short hold gets us a request id in seconds, and
+    #: ``/v1/status/{id}`` polling takes it from there with visible progress.
+    #: See :attr:`http_timeout`, which is always kept above this.
+    poll_seconds: int = 15
     max_retries: int = 5
     backoff_base: float = 2.0
     total_deadline: float = 900.0

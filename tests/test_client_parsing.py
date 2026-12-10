@@ -804,3 +804,63 @@ class TestTimeoutHandling:
         message = str(caught.value)
         assert "NVCF-POLL-SECONDS" in message
         assert "BIONEMO_DEADLINE" in message
+
+
+class TestGatewayTimeouts:
+    """A 504 with an empty body is the gateway giving up, not a bad request.
+
+    Boltz-2 returned 504 in CAI after minutes, because we asked for a 300s
+    connection hold instead of taking the 202 + request-id path. Retrying it
+    five times multiplied the wait by five and told us nothing new.
+    """
+
+    def test_the_poll_window_is_short_enough_to_get_a_request_id(self, settings):
+        # A long hold makes the gateway block and then 504. A short one hands
+        # back 202 + NVCF-REQID, and polling takes over with visible progress.
+        assert settings.poll_seconds <= 60
+        assert settings.http_timeout > settings.poll_seconds
+
+    @responses.activate
+    def test_a_504_is_retried_once_not_five_times(self, settings, no_sleep):
+        responses.post(settings.boltz2_url, body="", status=504)
+        with pytest.raises(BioNeMoHTTPError) as caught:
+            client.invoke(settings.boltz2_url, {"polymers": []}, settings,
+                          sleep=no_sleep)
+        assert len(responses.calls) == client.TIMEOUT_RETRIES + 1
+        message = str(caught.value)
+        assert "NVCF-POLL-SECONDS" in message
+        assert "empty body" in message
+
+    @responses.activate
+    def test_a_500_still_gets_the_full_budget(self, settings, no_sleep):
+        # A deterministic 500 is usually a rejected payload, and retrying is
+        # cheap enough to confirm it is deterministic.
+        responses.post(settings.boltz2_url, json={"error": "nope"}, status=500)
+        with pytest.raises(BioNeMoHTTPError):
+            client.invoke(settings.boltz2_url, {"polymers": []}, settings,
+                          sleep=no_sleep)
+        assert len(responses.calls) == settings.max_retries + 1
+
+    @responses.activate
+    def test_a_202_is_taken_to_the_status_endpoint(self, settings, no_sleep):
+        """The async path: accept, then poll, rather than holding a socket."""
+        responses.post(
+            settings.boltz2_url,
+            json={},
+            status=202,
+            headers={"NVCF-REQID": "abc-123"},
+        )
+        responses.get(
+            f"{settings.status_url}/abc-123",
+            json={
+                "structures": [{"structure": CIF_TEXT, "format": "mmcif"}],
+                "confidence_scores": [0.9],
+            },
+            status=200,
+        )
+        payload, _ = client.invoke(
+            settings.boltz2_url, {"polymers": []}, settings, sleep=no_sleep
+        )
+        text, fmt, conf, _, _ = parse_boltz2_response(payload)
+        assert fmt == "mmcif"
+        assert conf == pytest.approx(0.9)

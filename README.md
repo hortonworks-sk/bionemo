@@ -244,10 +244,27 @@ Boltz-2 hit exactly this: a 120s socket timeout against `NVCF-POLL-SECONDS:
 all. NVIDIA's own snippet pairs a 300s poll with a 400s curl `--max-time`.
 
 So `Settings.http_timeout` is derived, not configured: `max(request_timeout,
-poll_seconds + 60)`. And a timeout gets `TIMEOUT_RETRIES = 1` rather than the
-full `max_retries` budget, because a timed-out request carries no id to
-reattach to and each retry is another full inference. Connection errors, where
-nothing reached the service, still get the full budget.
+poll_seconds + 60)`.
+
+**But the long hold was the wrong approach entirely.** With
+`NVCF-POLL-SECONDS: 300` the gateway blocked and then answered `504` with an
+empty body after minutes -- no progress, no diagnosis, and a retry loop that
+multiplied the wait. NVCF has an async path for this: ask for a *short* hold,
+get `202` plus an `NVCF-REQID` within seconds, then poll
+`GET /v1/status/{id}`. That is what `_resolve` has always implemented; the long
+poll window had disabled it.
+
+`poll_seconds` therefore defaults to **15**, not 300. Requests that finish
+quickly still return 200 directly; slower ones hand back a request id and the
+poll loop reports progress as it goes.
+
+Retry budgets are split by what the failure means:
+
+| Failure | Budget | Why |
+|---|---|---|
+| Connection error | `max_retries` | Nothing reached the service; retrying is free |
+| 500, 502, 503, 429 | `max_retries` | Usually deterministic; cheap to confirm |
+| 408, 504, read timeout | `TIMEOUT_RETRIES` (1) | Job may be running upstream with no id to reattach to; each retry is another billable inference |
 
 ### mmCIF is the stored format; PDB only where DiffDock forces it
 

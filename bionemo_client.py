@@ -63,6 +63,12 @@ TIMEOUT_RETRIES = 1
 
 RETRY_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
+#: Gateway timeouts, where the job has most likely been accepted and is still
+#: running somewhere upstream. Retrying hammers a busy service and each attempt
+#: costs a full poll window, so these share the stingy timeout budget rather
+#: than the general one.
+GATEWAY_TIMEOUT_STATUS = frozenset({408, 504})
+
 #: Response header carrying the async request id. HTTP headers are
 #: case-insensitive and ``requests`` handles that for us, but NVIDIA's own docs
 #: write it both ways, so we also check a few spellings in the body.
@@ -301,15 +307,30 @@ def invoke(
                 continue
 
             if response.status_code in RETRY_STATUS:
-                if attempt >= settings.max_retries:
-                    raise BioNeMoHTTPError(response.status_code, url, response.text)
+                gateway = response.status_code in GATEWAY_TIMEOUT_STATUS
+                budget = TIMEOUT_RETRIES if gateway else settings.max_retries
+                if attempt >= budget:
+                    detail = ""
+                    if gateway:
+                        detail = (
+                            f" The gateway timed out after "
+                            f"{time.monotonic() - started:.0f}s with "
+                            f"NVCF-POLL-SECONDS={settings.poll_seconds}. The job "
+                            f"may still be running upstream; there is no request "
+                            f"id to reattach to it."
+                        )
+                    raise BioNeMoHTTPError(
+                        response.status_code, url,
+                        (response.text or "<empty body>") + detail,
+                    )
                 delay = _retry_after_seconds(response, attempt, settings.backoff_base)
-                # Include the body: a deterministic 5xx is usually a rejected
-                # payload, and waiting out every retry to see why is painful.
+                # Include the body and the elapsed time: a deterministic 5xx is
+                # usually a rejected payload, and a slow one is a timeout.
                 logger.warning(
-                    "HTTP %d from %s (attempt %d/%d, request %s); retrying in "
-                    "%.1fs. Response: %s",
-                    response.status_code, url, attempt + 1, settings.max_retries,
+                    "HTTP %d from %s after %.0fs (attempt %d/%d, request %s); "
+                    "retrying in %.1fs. Response: %s",
+                    response.status_code, url, time.monotonic() - started,
+                    attempt + 1, budget,
                     _format_bytes(_payload_size(payload)), delay,
                     (response.text or "<empty body>")[:300],
                 )

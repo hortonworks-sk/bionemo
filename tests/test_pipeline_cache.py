@@ -291,9 +291,14 @@ class TestReceptorPreparation:
         responses.get(
             cfg.RCSB_PDB_URL.format(pdb_id=cfg.TARGET_PDB_ID), body=pdb, status=200,
         )
+        # Boltz-2 is the default backend and returns mmCIF; here the mocked
+        # prediction is the crystal itself, so superposition is the identity.
         responses.post(
             settings.fold_url,
-            json={"structures_in_ranked_order": [{"structure": pdb, "confidence": 88.0}]},
+            json={
+                "structures": [{"structure": pdb, "format": "pdb"}],
+                "confidence_scores": [0.88],
+            },
             status=200,
         )
         responses.post(

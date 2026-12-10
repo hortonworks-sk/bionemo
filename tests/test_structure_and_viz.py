@@ -550,3 +550,101 @@ class TestFitReceptorToBudget:
             su.fit_receptor_to_budget(
                 MINI_PDB, self._ref(), max_bytes=10, radii=(30.0, 13.0)
             )
+
+
+#: Realistically shaped mmCIF, as a folding model would emit it.
+MINI_CIF = """data_prediction_1
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+ATOM 1 N N MET A 1 10.000 10.000 10.000 1.00 70.10
+ATOM 2 C CA MET A 1 11.000 10.000 10.000 1.00 88.50
+ATOM 3 C C MET A 1 12.000 10.000 10.000 1.00 70.10
+ATOM 4 C CA LYS A 2 13.500 12.000 10.000 1.00 92.20
+ATOM 5 C CA THR A 3 12.200 15.100 13.400 1.00 42.00
+ATOM 6 C CA GLY A 4 16.800 13.400 11.900 1.00 55.00
+HETATM 7 O O HOH A 5 20.000 20.000 20.000 1.00 30.00
+#
+"""
+
+
+class TestFormatSniffing:
+    def test_mmcif_is_detected_from_its_own_markers(self):
+        assert su.is_mmcif(MINI_CIF) is True
+
+    def test_pdb_is_not_mistaken_for_mmcif(self):
+        assert su.is_mmcif(MINI_PDB) is False
+
+    def test_viz_maps_formats_to_3dmol_names(self):
+        # 3Dmol.js calls it "cif", not "mmcif".
+        assert viz.model_format(MINI_CIF) == "cif"
+        assert viz.model_format(MINI_PDB) == "pdb"
+
+
+class TestMmcifToPdb:
+    """mmCIF is converted only where DiffDock forces PDB on us."""
+
+    def test_pdb_input_passes_through_untouched(self):
+        assert su.to_pdb(MINI_PDB) == MINI_PDB
+
+    def test_atom_site_loop_becomes_fixed_width_records(self):
+        out = su.to_pdb(MINI_CIF)
+        lines = [l for l in out.splitlines() if l.startswith(("ATOM", "HETATM"))]
+        assert len(lines) == 7
+        # Element-aligned atom names: " CA ", never "CA  ".
+        assert lines[1][12:16] == " CA "
+        # Coordinates land in the columns Bio.PDB and 3Dmol.js expect.
+        assert lines[1][30:38].strip() == "11.000"
+        assert lines[1][60:66].strip() == "88.50"
+        assert lines[1][21:22] == "A"
+
+    def test_record_type_is_preserved(self):
+        out = su.to_pdb(MINI_CIF)
+        assert any(l.startswith("HETATM") and "HOH" in l for l in out.splitlines())
+
+    def test_bfactors_survive_the_conversion(self):
+        assert su.bfactors(su.to_pdb(MINI_CIF)) == [88.5, 92.2, 42.0, 55.0]
+
+    def test_converted_structure_is_parseable_for_superposition(self):
+        out = su.to_pdb(MINI_CIF)
+        result = su.ca_superimpose(out, out)
+        assert result.rmsd == pytest.approx(0.0, abs=1e-6)
+
+    def test_superposition_accepts_mmcif_directly(self):
+        # _parse sniffs the format, so callers need not convert first.
+        result = su.ca_superimpose(MINI_CIF, MINI_CIF)
+        assert result.n_atoms == 4
+
+    def test_a_multi_character_chain_id_is_refused_not_truncated(self):
+        # PDB cannot express it; silently writing "L" for "LONG" would
+        # corrupt the receptor rather than fail.
+        bad = MINI_CIF.replace(" A 1 10.000", " LONG 1 10.000")
+        with pytest.raises(ValueError, match="one character"):
+            su.to_pdb(bad)
+
+    def test_missing_required_columns_is_a_clear_error(self):
+        stripped = "data_x\nloop_\n_atom_site.id\n_atom_site.Cartn_x\n1 1.0\n#\n"
+        with pytest.raises(ValueError, match="missing columns"):
+            su.to_pdb(stripped)
+
+    def test_no_rows_is_an_error_rather_than_an_empty_receptor(self):
+        with pytest.raises(ValueError, match="no readable _atom_site rows"):
+            su.to_pdb("data_x\nloop_\n_atom_site.label_atom_id\n#\n")
+
+    def test_dot_and_question_placeholders_are_treated_as_absent(self):
+        # mmCIF writes "." and "?" for unknown values.
+        with_dots = MINI_CIF.replace("1.00 70.10", ". ?")
+        out = su.to_pdb(with_dots)
+        first = [l for l in out.splitlines() if l.startswith("ATOM")][0]
+        assert first[54:60].strip() == "1.00"
+        assert first[60:66].strip() == "0.00"

@@ -125,7 +125,11 @@ class RunStore:
     """Owns the ``results/`` directory and the artifacts inside it."""
 
     TARGET_PDB = "target.pdb"
+    #: The predicted structure, stored in whatever format the model returned.
+    #: Boltz-2 emits mmCIF, OpenFold2/ESMFold emit PDB records; both are read
+    #: back by sniffing the content, so a cached run from either works.
     ESMFOLD_PDB = "esmfold.pdb"
+    PREDICTED_CIF = "predicted.cif"
     CRYSTAL_LIGAND_PDB = "crystal_ligand.pdb"
     #: The receptor block actually sent to DiffDock, per receptor name. Stored
     #: so the Dock tab renders exactly what was docked into rather than
@@ -223,7 +227,10 @@ class RunStore:
                 if isinstance(v, (int, float))
             },
             experimental_pdb=self.read_text(self.TARGET_PDB),
-            esmfold_pdb=self.read_text(self.ESMFOLD_PDB),
+            esmfold_pdb=(
+                self.read_text(self.PREDICTED_CIF)
+                or self.read_text(self.ESMFOLD_PDB)
+            ),
             crystal_ligand_pdb=self.read_text(self.CRYSTAL_LIGAND_PDB),
             receptor_pdbs=self.read_receptors(),
             generated=self.read_frame(self.GENERATED),
@@ -474,6 +481,53 @@ class RunReport:
     errors: list[str] = field(default_factory=list)
 
 
+def fetch_target_only(settings: Settings) -> CachedRun:
+    """Populate ``results/`` with the target structure alone -- no API key.
+
+    The target comes from RCSB, not from NVIDIA, so the Fold tab can show a real
+    protein before any hosted endpoint has been called. That matters for a demo:
+    an empty app is not a demo, and the folding backend being down is not a
+    reason to have nothing on screen.
+    """
+    store = RunStore(settings.results_dir)
+    store.ensure()
+    sequence = fetch_target_sequence(cfg.TARGET_PDB_ID)
+    experimental_pdb = fetch_target_pdb(cfg.TARGET_PDB_ID)
+
+    store.write_text(RunStore.TARGET_PDB, experimental_pdb)
+    crystal_ligand = su.extract_hetatm(
+        experimental_pdb, cfg.CRYSTAL_LIGAND_RESNAME, cfg.TARGET_CHAIN
+    )
+    if crystal_ligand.strip():
+        store.write_text(RunStore.CRYSTAL_LIGAND_PDB, crystal_ligand)
+
+    store.write_json(
+        RunStore.META,
+        {
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "mode": "live",
+            "params": settings.public_params(),
+            "sequence_length": len(sequence),
+            "mean_confidence": None,
+            "fold_available": False,
+            "receptors": {},
+            "observed_response_schemas": {},
+            "versions": _versions(),
+            "errors": [
+                "Target-only run: the experimental "
+                f"{cfg.TARGET_PDB_ID} structure was fetched from RCSB and no "
+                "hosted endpoint was called. Run with --generate --dock for the "
+                "full pipeline."
+            ],
+            "stages_run": {
+                "fold": False, "generate": False, "filter": False, "dock": False,
+            },
+        },
+    )
+    store.write_json(RunStore.TIMINGS, {})
+    return store.load()
+
+
 def run_pipeline(
     settings: Settings,
     *,
@@ -538,7 +592,12 @@ def run_pipeline(
             raw_keys["esmfold"] = {"error": str(exc)}
             progress("Fold", 1.0, "ESMFold unavailable; continuing")
         else:
-            store.write_text(RunStore.ESMFOLD_PDB, fold_result.pdb)
+            fold_artifact = (
+                RunStore.PREDICTED_CIF
+                if fold_result.structure_format in ("mmcif", "cif")
+                else RunStore.ESMFOLD_PDB
+            )
+            store.write_text(fold_artifact, fold_result.pdb)
             timings["Fold"] = fold_result.elapsed_s
             raw_keys["esmfold"] = fold_result.raw_keys
             progress(
@@ -640,7 +699,12 @@ def run_pipeline(
                         f"would not be comparable with the crystal."
                     )
                 else:
-                    aligned = su.transform_pdb(fold_result.pdb, superposition)
+                    # DiffDock's `protein` field takes PDB text and has no
+                    # mmCIF option, so convert here -- the only place the
+                    # format is forced on us. The stored artifact stays mmCIF.
+                    aligned = su.transform_pdb(
+                        su.to_pdb(fold_result.pdb), superposition
+                    )
                     try:
                         add_receptor(cfg.RECEPTOR_ESMFOLD, aligned, None)
                     except ValueError as exc:
@@ -710,6 +774,14 @@ def run_pipeline(
         "sequence_length": len(sequence),
         "mean_confidence": fold_result.mean_confidence if fold_result else None,
         "fold_available": fold_result is not None,
+        "fold_format": fold_result.structure_format if fold_result else None,
+        "fold_reported_confidence": (
+            fold_result.reported_confidence if fold_result else None
+        ),
+        #: Boltz-2 affinity predictions, when requested. affinity_pred_value is
+        #: predicted log(IC50) -- a real affinity estimate, unlike DiffDock's
+        #: pose confidence.
+        "affinities": dict(fold_result.affinities) if fold_result else {},
         "receptors": receptor_meta,
         "observed_response_schemas": raw_keys,
         "versions": _versions(),

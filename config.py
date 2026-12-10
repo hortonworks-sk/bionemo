@@ -48,12 +48,23 @@ RCSB_PDB_URL = "https://files.rcsb.org/download/{pdb_id}.pdb"
 #
 # ESMFold is kept selectable because a self-hosted BioNeMo NIM still serves it,
 # and because the hosted endpoint may yet come back.
+FOLD_BOLTZ2 = "boltz2"
 FOLD_OPENFOLD2 = "openfold2"
 FOLD_ESMFOLD = "esmfold"
-FOLD_BACKENDS = (FOLD_OPENFOLD2, FOLD_ESMFOLD)
+FOLD_BACKENDS = (FOLD_BOLTZ2, FOLD_OPENFOLD2, FOLD_ESMFOLD)
+
+#: Structure format each backend returns. Boltz-2 emits mmCIF only; the others
+#: emit PDB records. We keep whatever the model returned as the canonical
+#: artifact and convert to PDB only where DiffDock forces it.
+FOLD_FORMATS = {
+    FOLD_BOLTZ2: "mmcif",
+    FOLD_OPENFOLD2: "pdb",
+    FOLD_ESMFOLD: "pdb",
+}
 
 FOLD_BACKEND_LABELS = {
-    FOLD_OPENFOLD2: "OpenFold2 (hosted)",
+    FOLD_BOLTZ2: "Boltz-2 (hosted, mmCIF, can predict affinity)",
+    FOLD_OPENFOLD2: "OpenFold2 (hosted; currently failing server-side)",
     FOLD_ESMFOLD: "ESMFold (retired on the hosted tier; self-hosted NIM only)",
 }
 
@@ -62,6 +73,9 @@ FOLD_BACKEND_LABELS = {
 #: acids only, rejecting X/B/U/O/Z, which ESMFold accepted. 1M17 chain A is
 #: 333 aa of standard residues, so it satisfies both.
 FOLD_LIMITS: dict[str, tuple[int, frozenset[str]]] = {
+    # Boltz-2's published contract is maxLength 4096, pattern ^[A-Za-z]+$ --
+    # markedly looser than OpenFold2's strict 20-letter alphabet.
+    FOLD_BOLTZ2: (4096, frozenset("ABCDEFGHIKLMNPQRSTVWXYZ")),
     FOLD_OPENFOLD2: (1000, frozenset("ARNDCQEGHILKMFPSTWYV")),
     FOLD_ESMFOLD: (1024, frozenset("ACDEFGHIKLMNPQRSTVWYXBOU")),
 }
@@ -130,15 +144,26 @@ class Settings:
     status_url: str = "https://health.api.nvidia.com/v1/status"
     esmfold_path: str = "nvidia/esmfold"
     openfold2_path: str = "openfold/openfold2/predict-structure-from-msa-and-template"
+    boltz2_path: str = "mit/boltz2/predict"
     molmim_path: str = "nvidia/molmim/generate"
     diffdock_path: str = "mit/diffdock"
 
     # --- folding ----------------------------------------------------------
-    fold_backend: str = FOLD_OPENFOLD2
+    fold_backend: str = FOLD_BOLTZ2
     #: OpenFold2 runs up to 5 model parameter sets. One is plenty for a demo
     #: and is markedly faster.
     openfold2_models: tuple[int, ...] = (1,)
     openfold2_relax: bool = False
+    #: Boltz-2 sampling knobs, named exactly as its request schema does.
+    boltz2_recycling_steps: int = 1
+    boltz2_sampling_steps: int = 50
+    boltz2_diffusion_samples: int = 1
+    boltz2_step_scale: float = 1.2
+    boltz2_without_potentials: bool = True
+    #: Boltz-2 can co-fold a ligand and predict its binding affinity
+    #: (log IC50). That is a real affinity number, unlike DiffDock confidence,
+    #: so it is worth having -- but it makes the call slower, so it is opt-in.
+    boltz2_predict_affinity: bool = False
 
     # --- HTTP behaviour ---------------------------------------------------
     request_timeout: float = 120.0
@@ -203,15 +228,26 @@ class Settings:
         return f"{self.base_url.rstrip('/')}/{self.openfold2_path.lstrip('/')}"
 
     @property
+    def boltz2_url(self) -> str:
+        return f"{self.base_url.rstrip('/')}/{self.boltz2_path.lstrip('/')}"
+
+    @property
     def fold_url(self) -> str:
         """Endpoint for the selected folding backend."""
         if self.fold_backend == FOLD_ESMFOLD:
             return self.esmfold_url
-        return self.openfold2_url
+        if self.fold_backend == FOLD_OPENFOLD2:
+            return self.openfold2_url
+        return self.boltz2_url
+
+    @property
+    def fold_format(self) -> str:
+        """Structure format the selected backend returns: ``mmcif`` or ``pdb``."""
+        return FOLD_FORMATS.get(self.fold_backend, "pdb")
 
     @property
     def fold_limits(self) -> tuple[int, frozenset[str]]:
-        return FOLD_LIMITS.get(self.fold_backend, FOLD_LIMITS[FOLD_OPENFOLD2])
+        return FOLD_LIMITS.get(self.fold_backend, FOLD_LIMITS[FOLD_BOLTZ2])
 
     @property
     def molmim_url(self) -> str:
@@ -251,6 +287,16 @@ class Settings:
             "fold_path": self.fold_url.replace(self.base_url.rstrip("/") + "/", ""),
             "esmfold_path": self.esmfold_path,
             "openfold2_path": self.openfold2_path,
+            "boltz2_path": self.boltz2_path,
+            "fold_format": self.fold_format,
+            "boltz2": {
+                "recycling_steps": self.boltz2_recycling_steps,
+                "sampling_steps": self.boltz2_sampling_steps,
+                "diffusion_samples": self.boltz2_diffusion_samples,
+                "step_scale": self.boltz2_step_scale,
+                "without_potentials": self.boltz2_without_potentials,
+                "predict_affinity": self.boltz2_predict_affinity,
+            },
             "molmim_path": self.molmim_path,
             "diffdock_path": self.diffdock_path,
             "target_pdb_id": TARGET_PDB_ID,
@@ -309,9 +355,9 @@ class Settings:
         if viewer not in {VIEWER_PY3DMOL, VIEWER_MOLSTAR}:
             viewer = VIEWER_PY3DMOL
 
-        backend = _env_str("FOLD_BACKEND", FOLD_OPENFOLD2).strip().lower()
+        backend = _env_str("FOLD_BACKEND", FOLD_BOLTZ2).strip().lower()
         if backend not in FOLD_BACKENDS:
-            backend = FOLD_OPENFOLD2
+            backend = FOLD_BOLTZ2
 
         return cls(
             api_key=os.environ.get("NVIDIA_API_KEY") or None,
@@ -319,6 +365,16 @@ class Settings:
             status_url=_env_str("BIONEMO_STATUS_URL", cls.status_url),
             esmfold_path=_env_str("ESMFOLD_PATH", cls.esmfold_path),
             openfold2_path=_env_str("OPENFOLD2_PATH", cls.openfold2_path),
+            boltz2_path=_env_str("BOLTZ2_PATH", cls.boltz2_path),
+            boltz2_sampling_steps=_env_int(
+                "BOLTZ2_SAMPLING_STEPS", cls.boltz2_sampling_steps
+            ),
+            boltz2_diffusion_samples=_env_int(
+                "BOLTZ2_DIFFUSION_SAMPLES", cls.boltz2_diffusion_samples
+            ),
+            boltz2_predict_affinity=_env_bool(
+                "BOLTZ2_PREDICT_AFFINITY", cls.boltz2_predict_affinity
+            ),
             fold_backend=backend,
             molmim_path=_env_str("MOLMIM_PATH", cls.molmim_path),
             diffdock_path=_env_str("DIFFDOCK_PATH", cls.diffdock_path),

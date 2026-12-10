@@ -53,6 +53,12 @@ def main(argv: list[str] | None = None) -> int:
         "--write-iceberg", action="store_true",
         help="Also write the ranked hits to Iceberg (needs CDW_CONNECTION_NAME).",
     )
+    parser.add_argument(
+        "--target-only", action="store_true",
+        help="Fetch just the target structure from RCSB and stop. No API key "
+             "needed -- gives the app a real protein to show before any hosted "
+             "endpoint is called.",
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args(argv)
 
@@ -60,6 +66,14 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
     )
+
+    if args.target_only:
+        run = pipeline.fetch_target_only(Settings.from_env())
+        print(
+            f"Fetched {cfg.TARGET_PDB_ID} into {Settings.from_env().results_dir}. "
+            f"{run.meta['sequence_length']} residues. Open the app to view it."
+        )
+        return 0
 
     # With no stage flags, run everything.
     do_generate = args.generate or not (args.generate or args.dock)

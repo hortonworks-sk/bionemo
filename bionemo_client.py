@@ -44,7 +44,14 @@ from typing import Any, Callable, Mapping, Sequence
 
 import requests
 
-from config import FOLD_ESMFOLD, FOLD_LIMITS, FOLD_OPENFOLD2, Settings
+import config as cfg
+from config import (
+    FOLD_BOLTZ2,
+    FOLD_ESMFOLD,
+    FOLD_LIMITS,
+    FOLD_OPENFOLD2,
+    Settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +90,9 @@ class BioNeMoTimeout(BioNeMoError):
 
 @dataclass(frozen=True)
 class FoldResult:
+    #: The structure text exactly as the model returned it. For Boltz-2 that is
+    #: mmCIF; for OpenFold2/ESMFold, PDB records. Named ``pdb`` for history --
+    #: check :attr:`structure_format` before parsing it.
     pdb: str
     per_residue_confidence: list[float]
     mean_confidence: float
@@ -91,7 +101,17 @@ class FoldResult:
     #: (OpenFold2 does; ESMFold did not). Distinct from the per-residue
     #: B-factor values above.
     reported_confidence: float | None = None
+    #: ``"mmcif"`` or ``"pdb"``. 3Dmol.js reads both, so the viewer needs no
+    #: conversion; only the DiffDock request does.
+    structure_format: str = "pdb"
+    #: Boltz-2 affinity predictions, keyed by ligand id, when requested.
+    affinities: dict[str, Any] = field(default_factory=dict)
     raw_keys: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def structure(self) -> str:
+        """The structure text, under a name that does not imply a format."""
+        return self.pdb
 
 
 @dataclass(frozen=True)
@@ -643,12 +663,13 @@ def parse_openfold2_response(payload: Any) -> tuple[str, float | None, dict[str,
     return pdb, None, {**raw_keys, "variant": f"fallback:{raw_keys.get('variant')}"}
 
 
-def extract_bfactors(pdb_text: str) -> list[float]:
+def _bfactors_from_pdb(pdb_text: str) -> list[float]:
     """Per-residue confidence from the B-factor column of CA atoms.
 
-    ESMFold writes its per-residue confidence (pLDDT) into the B-factor column,
-    so one value per residue means reading it off the alpha carbons. Columns are
-    fixed-width per the PDB spec: 61-66 is the B-factor, 13-16 the atom name.
+    Folding models write per-residue confidence (pLDDT) into the B-factor
+    column, so one value per residue means reading it off the alpha carbons.
+    Columns are fixed-width per the PDB spec: 61-66 is the B-factor, 13-16 the
+    atom name.
     """
     values: list[float] = []
     for line in pdb_text.splitlines():
@@ -663,6 +684,166 @@ def extract_bfactors(pdb_text: str) -> list[float]:
     return values
 
 
+def _bfactors_from_mmcif(text: str) -> list[float]:
+    """Per-residue confidence from an mmCIF ``_atom_site`` loop.
+
+    mmCIF is a tagged loop format, not fixed-width: the loop header names its
+    columns in order, so we look up the indices we need rather than slicing at
+    fixed offsets. ``B_iso_or_equiv`` is where folding models put pLDDT, and it
+    is also the field 3Dmol.js reads for ``prop: 'b'`` colouring, so the viewer
+    and these numbers agree by construction.
+    """
+    columns: list[str] = []
+    values: list[float] = []
+    state = "scan"
+    i_atom = i_b = -1
+
+    for raw in text.splitlines():
+        line = raw.strip()
+
+        if state == "scan":
+            if line.startswith("_atom_site."):
+                columns = [line.split(".", 1)[1].split()[0]]
+                state = "header"
+            continue
+
+        if state == "header":
+            if line.startswith("_atom_site."):
+                columns.append(line.split(".", 1)[1].split()[0])
+                continue
+            if "label_atom_id" not in columns or "B_iso_or_equiv" not in columns:
+                return []
+            i_atom = columns.index("label_atom_id")
+            i_b = columns.index("B_iso_or_equiv")
+            state = "rows"
+            # Fall through: this line is already the first data row.
+
+        if state == "rows":
+            # Any tag, comment or blank ends the loop.
+            if not line or line[0] in "#_" or line.startswith(("loop_", "data_")):
+                break
+            fields = line.split()
+            if len(fields) <= max(i_atom, i_b):
+                continue
+            if fields[i_atom].strip("\"'") != "CA":
+                continue
+            try:
+                values.append(float(fields[i_b]))
+            except ValueError:
+                continue
+
+    return values
+
+
+def extract_bfactors(text: str, structure_format: str = "pdb") -> list[float]:
+    """Per-residue confidence, from either PDB records or an mmCIF loop."""
+    if structure_format.lower() in ("mmcif", "cif"):
+        return _bfactors_from_mmcif(text)
+    return _bfactors_from_pdb(text)
+
+
+def parse_boltz2_response(
+    payload: Any,
+) -> tuple[str, str, float | None, dict[str, Any], dict[str, Any]]:
+    """Pull the structure, its format, confidence and affinities out of Boltz-2.
+
+    Schema verified against the published OpenAPI spec and NVIDIA's own
+    snippet on build.nvidia.com/mit/boltz2:
+
+    * ``structures``: ``[{structure, format, name, source}]``, ``format`` a
+      const ``"mmcif"``.
+    * ``confidence_scores``: ``[float]``, one per returned structure.
+    * ``affinities``: ``{ligand_id: {affinity_pred_value, ...}}`` where
+      ``affinity_pred_value`` is predicted log(IC50).
+
+    Returns ``(structure_text, format, confidence, affinities, raw_keys)``.
+    """
+    if isinstance(payload, str):
+        return payload, "pdb", None, {}, {"fold_variant": "bare_string"}
+    if not isinstance(payload, Mapping):
+        raise BioNeMoError(
+            f"Boltz-2 returned {type(payload).__name__}, not an object."
+        )
+
+    structures = payload.get("structures")
+    if not isinstance(structures, list) or not structures:
+        raise BioNeMoError(
+            "Boltz-2 response has no 'structures' array. "
+            f"Keys present: {sorted(payload)}"
+        )
+    first = structures[0]
+    if not isinstance(first, Mapping):
+        raise BioNeMoError("Boltz-2 'structures[0]' is not an object.")
+    text = first.get("structure")
+    if not isinstance(text, str) or not text.strip():
+        raise BioNeMoError("Boltz-2 'structures[0].structure' is empty.")
+
+    # The spec pins this to "mmcif", but trust the response over the spec.
+    fmt = first.get("format")
+    fmt = fmt.lower() if isinstance(fmt, str) and fmt.strip() else "mmcif"
+
+    confidence: float | None = None
+    scores = payload.get("confidence_scores")
+    if isinstance(scores, list) and scores:
+        try:
+            confidence = float(scores[0])
+        except (TypeError, ValueError):
+            confidence = None
+
+    affinities = payload.get("affinities")
+    affinities = dict(affinities) if isinstance(affinities, Mapping) else {}
+
+    raw_keys = {
+        "fold_variant": "structures[0].structure",
+        "structure_format": fmt,
+        "n_structures": len(structures),
+        "confidence_scores": scores if isinstance(scores, list) else None,
+        "ptm_scores": payload.get("ptm_scores"),
+        "affinity_ligands": sorted(affinities),
+        "response_keys": sorted(payload),
+    }
+    return text, fmt, confidence, affinities, raw_keys
+
+
+def boltz2_payload(sequence: str, settings: Settings) -> dict[str, Any]:
+    """Build a Boltz-2 request body. Field names are from its published schema.
+
+    Boltz-2 takes an MSA per polymer. NVIDIA's own example passes the query
+    sequence as a single-row a3m alignment, which is the no-MSA-search path, so
+    that is what we send -- single-sequence mode, explicitly rather than by
+    omission.
+    """
+    polymer: dict[str, Any] = {
+        "id": "A",
+        "molecule_type": "protein",
+        "sequence": sequence,
+        "msa": {
+            "uniref90": {
+                "a3m": {"alignment": f">query\n{sequence}", "format": "a3m"}
+            }
+        },
+    }
+    body: dict[str, Any] = {
+        "polymers": [polymer],
+        "recycling_steps": settings.boltz2_recycling_steps,
+        "sampling_steps": settings.boltz2_sampling_steps,
+        "diffusion_samples": settings.boltz2_diffusion_samples,
+        "step_scale": settings.boltz2_step_scale,
+        "without_potentials": settings.boltz2_without_potentials,
+    }
+    if settings.boltz2_predict_affinity:
+        # Affinity is computed between one ligand and the rest of the system,
+        # so the seed is co-folded with the target.
+        body["ligands"] = [
+            {
+                "id": "L1",
+                "smiles": cfg.SEED_SMILES[cfg.CRYSTAL_LIGAND_SEED],
+                "predict_affinity": True,
+            }
+        ]
+    return body
+
+
 def fold(
     sequence: str,
     settings: Settings,
@@ -672,14 +853,29 @@ def fold(
 ) -> FoldResult:
     """Predict a structure with the configured folding backend. Stateless.
 
-    Defaults to OpenFold2, because NVIDIA retired hosted ESMFold on 2026-08-24
-    and it now returns 404. ESMFold remains selectable for a self-hosted NIM.
+    Defaults to Boltz-2. Hosted ESMFold was retired on 2026-08-24 (404), and
+    hosted OpenFold2 currently faults server-side with a CUDA error on every
+    request, including in NVIDIA's own playground. Both remain selectable.
+
+    Boltz-2 returns mmCIF rather than PDB records, which the rest of the code
+    carries through as :attr:`FoldResult.structure_format`.
     """
     backend = settings.fold_backend
     cleaned = validate_sequence(sequence, backend)
     reported: float | None = None
+    fmt = "pdb"
+    affinities: dict[str, Any] = {}
 
-    if backend == FOLD_ESMFOLD:
+    if backend == FOLD_BOLTZ2:
+        payload, elapsed = invoke(
+            settings.boltz2_url,
+            boltz2_payload(cleaned, settings),
+            settings,
+            session=session,
+            sleep=sleep,
+        )
+        pdb, fmt, reported, affinities, raw_keys = parse_boltz2_response(payload)
+    elif backend == FOLD_ESMFOLD:
         payload, elapsed = invoke(
             settings.esmfold_url, {"sequence": cleaned}, settings,
             session=session, sleep=sleep,
@@ -696,13 +892,14 @@ def fold(
         )
         pdb, reported, raw_keys = parse_openfold2_response(payload)
 
-    confidences = extract_bfactors(pdb)
+    confidences = extract_bfactors(pdb, fmt)
     mean_conf = sum(confidences) / len(confidences) if confidences else 0.0
     raw_keys = {
         **raw_keys,
         "backend": backend,
         "sequence_length": len(cleaned),
         "reported_confidence": reported,
+        "structure_format": fmt,
     }
     return FoldResult(
         pdb=pdb,
@@ -710,6 +907,8 @@ def fold(
         mean_confidence=mean_conf,
         elapsed_s=elapsed,
         reported_confidence=reported,
+        structure_format=fmt,
+        affinities=affinities,
         raw_keys=raw_keys,
     )
 

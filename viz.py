@@ -595,6 +595,20 @@ def confidence_scale(values: Sequence[float]) -> tuple[float, float]:
     return (0.0, 1.0) if top <= 1.5 else (0.0, 100.0)
 
 
+def model_format(text: str) -> str:
+    """3Dmol.js format name for a structure blob.
+
+    3Dmol.js ships first-class parsers for both ``pdb`` and ``cif``, and its
+    CIF reader populates ``B_iso_or_equiv`` into the atom's ``b`` field -- the
+    same field ``prop: 'b'`` colouring reads. So mmCIF renders and colours
+    without any conversion; the format is just an argument.
+    """
+    head = text.lstrip()[:4096]
+    if head.startswith("data_") or "_atom_site." in head:
+        return "cif"
+    return "pdb"
+
+
 def view_structure_confidence(
     pdb_text: str,
     confidences: Sequence[float] | None = None,
@@ -602,7 +616,10 @@ def view_structure_confidence(
     height: int = 480,
     dark: bool = False,
 ) -> str:
-    """Cartoon coloured by B-factor, which for ESMFold is per-residue confidence.
+    """Cartoon coloured by B-factor, which is per-residue model confidence.
+
+    Accepts PDB records or mmCIF; the format is detected and handed to
+    3Dmol.js, which reads both.
 
     The ``roygb`` gradient runs red -> blue as the value rises, so low-confidence
     regions read warm and confident regions read blue -- the same direction as
@@ -613,7 +630,7 @@ def view_structure_confidence(
     low, high = confidence_scale(list(confidences or []))
     pal = palette(dark)
     view = py3Dmol.view(width=width, height=height)
-    view.addModel(pdb_text, "pdb")
+    view.addModel(pdb_text, model_format(pdb_text))
     view.setStyle(
         {
             "cartoon": {
@@ -647,9 +664,9 @@ def view_overlay(
 
     pal = palette(dark)
     view = py3Dmol.view(width=width, height=height)
-    view.addModel(experimental_pdb, "pdb")
+    view.addModel(experimental_pdb, model_format(experimental_pdb))
     view.setStyle({"model": 0}, {"cartoon": {"color": pal.crystal, "opacity": 0.65}})
-    view.addModel(predicted_pdb, "pdb")
+    view.addModel(predicted_pdb, model_format(predicted_pdb))
     view.setStyle({"model": 1}, {"cartoon": {"color": pal.series[0]}})
     view.setBackgroundColor(pal.surface)
     view.zoomTo()
@@ -677,7 +694,7 @@ def view_complex(
     view = py3Dmol.view(width=width, height=height)
 
     # Model 0: receptor.
-    view.addModel(protein_pdb, "pdb")
+    view.addModel(protein_pdb, model_format(protein_pdb))
     view.setStyle({"model": 0}, {"cartoon": {"color": "spectrum", "opacity": 0.55}})
 
     # Model 1: the docked pose.

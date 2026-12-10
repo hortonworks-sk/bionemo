@@ -175,52 +175,91 @@ build.nvidia.com rather than from memory:
 | Model | Hosted path | Request |
 |---|---|---|
 | OpenFold2 | `POST /v1/biology/openfold/openfold2/predict-structure-from-msa-and-template` | `{"sequence": str}`, ≤ 1000, strict 20-AA alphabet; optional `selected_models`, `relax_prediction` |
+| Boltz-2 | `POST /v1/biology/mit/boltz2/predict` | `polymers`, `ligands`, `recycling_steps`, `sampling_steps`, `diffusion_samples`, `step_scale`, `without_potentials`; sequence ≤ 4096, `^[A-Za-z]+$` |
 | ESMFold | `POST /v1/biology/nvidia/esmfold` | `{"sequence": str}`, ≤ 1024 chars — **retired, returns 404** |
 | MolMIM | `POST /v1/biology/nvidia/molmim/generate` | `smi`, `algorithm`, `num_molecules` 1–100, `iterations`, `property_name`, `particles`, `minimize`, `min_similarity`, `scaled_radius` |
 | DiffDock | `POST /v1/biology/mit/diffdock` | `protein`, `ligand`, `ligand_file_type`, `num_poses` ≤ 100, `time_divisions` 3–20, `steps` ≤ 18, `save_trajectory`, `is_staged` |
 
-### Hosted ESMFold is retired — this project uses OpenFold2
+### Folding backend: Boltz-2 by default, because the other two are unavailable
 
-NVIDIA retired hosted ESMFold on **2026-08-24**. A live call with a valid key
-now returns:
+Stage 1 is pluggable via `FOLD_BACKEND`. The default is **Boltz-2**, after both
+alternatives turned out to be unusable on the hosted tier:
+
+| Backend | Hosted status | Output |
+|---|---|---|
+| **Boltz-2** (default) | live | mmCIF, optional binding affinity |
+| OpenFold2 | **HTTP 500, CUDA fault** | PDB |
+| ESMFold | **HTTP 404, retired 2026-08-24** | PDB |
+
+**ESMFold** was retired on 2026-08-24. A live call with a valid key returns
+`404 {"detail":"Function 'a68c59e0-...': Not found for account '...'"}` while
+the same key gets 200 from MolMIM, so it is the sunset rather than an
+entitlement problem. It is absent from build.nvidia.com's own biology
+catalogue. ESM2 (08/24/2026) and AlphaFold2 / AlphaFold2-Multimer (09/24/2026)
+are sunset too, and there is no public ESMFold container -- only "Apply to
+Self-Host". `FOLD_BACKEND=esmfold` still works against a self-hosted NIM.
+
+**OpenFold2** faults server-side. Every request returns:
 
 ```
-HTTP 404 {"detail":"Function 'a68c59e0-...': Not found for account '...'"}
+HTTP 500 {"error":"Internal Server Error, at /biology/openfold/openfold2/
+predict-structure-from-msa-and-template: CUDA error: unspecified launch failure"}
 ```
 
-That is the sunset, not an entitlement or path problem — the same key gets HTTP
-200 from MolMIM. The build.nvidia.com page still advertises the endpoint and is
-simply stale. ESM2 (08/24/2026) and AlphaFold2 / AlphaFold2-Multimer
-(09/24/2026) are sunset as well, and there is no public ESMFold container
-either, only "Apply to Self-Host".
+Deterministic across retries, and reproducible in **NVIDIA's own playground**
+(`build.nvidia.com/openfold/openfold2` → Experience → View Examples →
+Generate), which returns the same 500. That rules out our request, our auth and
+our schema: it is a GPU fault in their deployment, with no client-side
+workaround. The backend stays selectable for when it is fixed.
 
-So **the default folding backend is OpenFold2**, the closest surviving drop-in:
-sequence in, PDB text out. Set `FOLD_BACKEND=esmfold` to point stage 1 at a
-self-hosted BioNeMo NIM, or if the hosted endpoint ever returns.
+**Boltz-2** request and response schemas, verified against its published
+OpenAPI spec and NVIDIA's own snippet:
 
-Two differences from ESMFold that the code enforces locally, so you get a clear
-message instead of a server-side 422:
+- Request: `polymers: [{id, molecule_type, sequence, msa}]`, optional
+  `ligands: [{id, smiles, predict_affinity}]`, plus `recycling_steps`,
+  `sampling_steps`, `diffusion_samples`, `step_scale`, `without_potentials`.
+  Sequence limits are `maxLength 4096`, `pattern ^[A-Za-z]+$` — far looser than
+  OpenFold2's strict 20-letter alphabet.
+- Response: `structures: [{structure, format, name, source}]` with `format` a
+  const `"mmcif"`, `confidence_scores: [float]`, `ptm_scores`, and
+  `affinities: {ligand_id: {affinity_pred_value, affinity_probability_binary}}`
+  where `affinity_pred_value` is **predicted log(IC50)**.
 
-- **Alphabet**: OpenFold2 accepts only the 20 standard amino acids
-  (`^[ARNDCQEGHILKMFPSTWYV]+$`), rejecting `X/B/U/O/Z` which ESMFold allowed.
-- **Length**: 1000 residues rather than 1024.
+Boltz-2 takes an MSA per polymer. NVIDIA's own example passes the query
+sequence as a single-row a3m alignment, so that is what we send — explicit
+single-sequence mode rather than omission. `BOLTZ2_PREDICT_AFFINITY=true`
+co-folds the seed ligand and returns an affinity estimate; it is off by default
+because it makes the call slower.
 
-1M17 chain A is 333 residues of standard amino acids, so it satisfies both; a
-test asserts this, because the demo cannot fold its own target otherwise.
+### mmCIF is the stored format; PDB only where DiffDock forces it
 
-OpenFold2 also returns a scalar model confidence of its own, surfaced as
-`FoldResult.reported_confidence` and kept distinct from the per-residue
-B-factor values. It reports some failures **in-band with HTTP 200** via
-`of2_nim_handled_error_message`, which the parser checks first.
+Boltz-2 returns mmCIF, which is the better format: PDB's fixed-width records
+cannot express more than 99,999 atoms, 9,999 residues per chain or
+multi-character chain ids, and mmCIF carries richer typed metadata. So the
+mmCIF is what gets stored, and what gets rendered — **3Dmol.js has a
+first-class `cif` parser**, and its CIF reader populates `B_iso_or_equiv` into
+the atom's `b` field, the same field `prop: 'b'` colouring reads. The
+confidence cartoon therefore works on mmCIF with no conversion at all.
 
-Other live hosted folders, if you want to swap: **Boltz-2**
-(`/v1/biology/mit/boltz2/predict`, returns mmCIF, can also predict binding
-affinity) and **OpenFold3** (`/v1/biology/openfold/openfold3/predict`). Both
-would need mmCIF handling, which this project does not have.
+Conversion happens in exactly one place: **DiffDock's `protein` field takes PDB
+text and has no mmCIF option**, so `structure_utils.to_pdb` converts at that
+boundary. It reads the `_atom_site` loop directly rather than going through
+`Bio.PDB.MMCIFParser`, which requires columns (`label_alt_id`) that a minimally
+written file may omit. Verified against RCSB's own `1M17.cif` versus
+`1M17.pdb`: 2512/2512 ATOM lines, **0.0000 Å** maximum coordinate deviation,
+identical B-factors, and the `AQ4` ligand intact at 29 atoms. A structure past
+PDB's limits raises rather than silently writing corrupt columns.
 
 **Stage 1 is non-fatal.** If folding fails for any reason, the run records it,
-drops the `esmfold` receptor from docking, and the Fold tab falls back to the
-experimental structure — stages 2-5 are unaffected.
+drops the predicted receptor from docking, and the Fold tab falls back to the
+experimental structure — clearly labelled, with a note that crystallographic
+B-factors are not prediction confidence. Stages 2-5 are unaffected.
+
+**Folding an arbitrary sequence**: the Fold tab has a "Fold your own sequence"
+panel — paste one-letter codes, get a structure and a download. It is separate
+from the pipeline on purpose: the pipeline's pose-vs-crystal validation only
+means something for EGFR/1M17, so an arbitrary sequence gets the structure and
+no claims beyond it.
 
 ### DiffDock takes the receptor inline, so the receptor is cropped to the pocket
 
@@ -319,7 +358,7 @@ this project does not yet parse.
 config.py            env-driven settings; importing it never needs a key
 bionemo_client.py    HTTP: auth, 202/302 handling, backoff; one fn per endpoint
 chem_filters.py      RDKit descriptors, dedupe, Lipinski
-structure_utils.py   PDB surgery, pocket cropping, superposition, pose RMSD
+structure_utils.py   PDB/mmCIF surgery, pocket cropping, superposition, RMSD
 viz.py               every figure and viewer helper (no Streamlit imports)
 pipeline.py          stateless stages + RunStore caching + orchestration
 iceberg_io.py        optional Iceberg sink; skips cleanly off-platform

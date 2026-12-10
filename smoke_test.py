@@ -53,8 +53,9 @@ def _dump(path: Path, name: str, payload: object) -> None:
 def check_fold(settings: Settings, dump_dir: Path | None) -> bool:
     """Check whichever folding backend is configured.
 
-    Defaults to OpenFold2: NVIDIA retired hosted ESMFold on 2026-08-24 and it
-    now answers 404 for every account.
+    Defaults to Boltz-2. Hosted ESMFold was retired on 2026-08-24 (404), and
+    hosted OpenFold2 currently faults server-side with a CUDA error on every
+    request, including in NVIDIA's own playground.
     """
     name = settings.fold_backend
     try:
@@ -73,8 +74,14 @@ def check_fold(settings: Settings, dump_dir: Path | None) -> bool:
         print(
             _line(
                 name, PASS,
-                f"{len(result.per_residue_confidence)} residues, mean B-factor "
-                f"{mean:.1f}{extra}, shape {result.raw_keys.get('variant')!r}",
+                f"{len(result.per_residue_confidence)} residues, "
+                f"{result.structure_format} output, mean confidence "
+                f"{mean:.1f}{extra}, shape "
+                f"{result.raw_keys.get('fold_variant') or result.raw_keys.get('variant')!r}"
+                + (
+                    f", affinities for {sorted(result.affinities)}"
+                    if result.affinities else ""
+                ),
                 result.elapsed_s,
             )
         )
@@ -84,6 +91,10 @@ def check_fold(settings: Settings, dump_dir: Path | None) -> bool:
         if "404" in str(exc) and name == cfg.FOLD_ESMFOLD:
             print("        Hosted ESMFold was retired on 2026-08-24. Use the")
             print("        default backend instead: unset FOLD_BACKEND.")
+        elif "CUDA" in str(exc) and name == cfg.FOLD_OPENFOLD2:
+            print("        This is a GPU fault inside NVIDIA's deployment, not")
+            print("        a problem with the request -- their own playground")
+            print("        fails the same way. Use FOLD_BACKEND=boltz2.")
         return False
 
 

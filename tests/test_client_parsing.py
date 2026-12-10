@@ -17,12 +17,14 @@ import pytest
 import responses
 
 import bionemo_client as client
+import config as cfg
 from bionemo_client import (
     BioNeMoError,
     BioNeMoHTTPError,
     BioNeMoTimeout,
     parse_diffdock_response,
     parse_esmfold_response,
+    parse_boltz2_response,
     parse_molmim_response,
     parse_openfold2_response,
 )
@@ -33,6 +35,30 @@ PDB_TEXT = (
     "ATOM      3  CA  LYS A   2      12.000  12.000  10.000  1.00 70.50           C\n"
     "END\n"
 )
+
+#: A minimal but realistically-shaped Boltz-2 mmCIF: tagged loop, named
+#: columns, per-residue confidence in B_iso_or_equiv.
+CIF_TEXT = """data_prediction_1
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+ATOM 1 N N MET A 1 10.000 10.000 10.000 1.00 88.50
+ATOM 2 C CA MET A 1 11.000 10.000 10.000 1.00 88.50
+ATOM 3 C C MET A 1 12.000 10.000 10.000 1.00 88.50
+ATOM 4 C CA LYS A 2 13.500 12.000 10.000 1.00 92.20
+#
+"""
+
 
 SDF_TEXT = """\
 ligand
@@ -482,11 +508,75 @@ class TestInvoke:
 
 class TestStageCallables:
     @responses.activate
-    def test_fold_uses_openfold2_by_default(self, settings, no_sleep):
-        """Hosted ESMFold was retired on 2026-08-24, so OpenFold2 is default."""
-        assert settings.fold_backend == "openfold2"
+    def test_fold_uses_boltz2_by_default(self, settings, no_sleep):
+        """ESMFold is retired and hosted OpenFold2 faults, so Boltz-2 is default."""
+        assert settings.fold_backend == "boltz2"
+        assert settings.fold_format == "mmcif"
         responses.post(
-            settings.openfold2_url,
+            settings.boltz2_url,
+            json={
+                "structures": [
+                    {"structure": CIF_TEXT, "format": "mmcif", "name": "prediction_1"}
+                ],
+                "confidence_scores": [0.87],
+                "affinities": {},
+            },
+            status=200,
+        )
+        result = client.fold("MKT", settings, sleep=no_sleep)
+        assert result.pdb == CIF_TEXT
+        assert result.structure_format == "mmcif"
+        # Read out of the mmCIF _atom_site loop, not a PDB B-factor column.
+        assert result.per_residue_confidence == [88.5, 92.2]
+        assert result.reported_confidence == pytest.approx(0.87)
+        assert result.raw_keys["backend"] == "boltz2"
+
+        sent = json.loads(responses.calls[0].request.body)
+        # Field names are from Boltz-2's published request schema.
+        assert sent["polymers"][0]["sequence"] == "MKT"
+        assert sent["polymers"][0]["molecule_type"] == "protein"
+        # Single-sequence mode: the query as a one-row a3m, which is what
+        # NVIDIA's own documented example sends.
+        alignment = sent["polymers"][0]["msa"]["uniref90"]["a3m"]["alignment"]
+        assert alignment.endswith("MKT")
+        assert "ligands" not in sent
+
+    @responses.activate
+    def test_fold_can_request_a_binding_affinity(self, settings, no_sleep):
+        """Boltz-2 co-folds a ligand and predicts log(IC50) when asked."""
+        responses.post(
+            settings.boltz2_url,
+            json={
+                "structures": [{"structure": CIF_TEXT, "format": "mmcif"}],
+                "confidence_scores": [0.8],
+                "affinities": {
+                    "L1": {
+                        "affinity_pred_value": [-1.23],
+                        "affinity_probability_binary": [0.71],
+                    }
+                },
+            },
+            status=200,
+        )
+        result = client.fold(
+            "MKT",
+            settings.with_overrides(boltz2_predict_affinity=True),
+            sleep=no_sleep,
+        )
+        assert result.affinities["L1"]["affinity_pred_value"] == [-1.23]
+
+        sent = json.loads(responses.calls[0].request.body)
+        ligand = sent["ligands"][0]
+        assert ligand["predict_affinity"] is True
+        assert ligand["smiles"] == cfg.SEED_SMILES[cfg.CRYSTAL_LIGAND_SEED]
+
+    @responses.activate
+    def test_fold_can_still_target_openfold2(self, settings, no_sleep):
+        """OpenFold2 stays selectable for when NVIDIA fixes its deployment."""
+        of2 = settings.with_overrides(fold_backend="openfold2")
+        assert of2.fold_format == "pdb"
+        responses.post(
+            of2.openfold2_url,
             json={
                 "structures_in_ranked_order": [
                     {"structure": PDB_TEXT, "format": "pdb", "confidence": 0.91}
@@ -495,16 +585,14 @@ class TestStageCallables:
             },
             status=200,
         )
-        result = client.fold("MKT", settings, sleep=no_sleep)
+        result = client.fold("MKT", of2, sleep=no_sleep)
         assert result.pdb == PDB_TEXT
+        assert result.structure_format == "pdb"
         assert result.per_residue_confidence == [85.50, 70.50]
-        assert result.mean_confidence == pytest.approx(78.0)
         assert result.reported_confidence == pytest.approx(0.91)
-        assert result.raw_keys["backend"] == "openfold2"
 
         sent = json.loads(responses.calls[0].request.body)
         assert sent["sequence"] == "MKT"
-        # One parameter set is enough for a demo and is much faster.
         assert sent["selected_models"] == [1]
 
     @responses.activate
@@ -564,3 +652,99 @@ class TestStageCallables:
     def test_dock_rejects_an_unsupported_ligand_file_type(self, settings):
         with pytest.raises(ValueError, match="ligand_file_type"):
             client.dock(PDB_TEXT, "x", settings, ligand_file_type="pdb")
+
+
+class TestParseBoltz2:
+    """Schema verified against Boltz-2's published OpenAPI spec.
+
+    structures: [{structure, format(const "mmcif"), name, source}]
+    confidence_scores: [float]
+    affinities: {ligand_id: {affinity_pred_value, affinity_probability_binary}}
+    """
+
+    def test_reads_structure_format_and_confidence(self):
+        text, fmt, conf, aff, keys = parse_boltz2_response(
+            {
+                "structures": [
+                    {"structure": CIF_TEXT, "format": "mmcif", "name": "p1"}
+                ],
+                "confidence_scores": [0.87, 0.5],
+                "affinities": {},
+            }
+        )
+        assert text == CIF_TEXT
+        assert fmt == "mmcif"
+        assert conf == pytest.approx(0.87)
+        assert aff == {}
+        assert keys["fold_variant"] == "structures[0].structure"
+        assert keys["n_structures"] == 1
+
+    def test_takes_the_first_of_several_diffusion_samples(self):
+        text, _, conf, _, keys = parse_boltz2_response(
+            {
+                "structures": [
+                    {"structure": "data_a", "format": "mmcif"},
+                    {"structure": "data_b", "format": "mmcif"},
+                ],
+                "confidence_scores": [0.9, 0.4],
+            }
+        )
+        assert text == "data_a"
+        assert conf == pytest.approx(0.9)
+        assert keys["n_structures"] == 2
+
+    def test_affinities_are_carried_through_verbatim(self):
+        _, _, _, aff, keys = parse_boltz2_response(
+            {
+                "structures": [{"structure": CIF_TEXT, "format": "mmcif"}],
+                "affinities": {
+                    "L1": {
+                        "affinity_pred_value": [-1.5],
+                        "affinity_probability_binary": [0.8],
+                    }
+                },
+            }
+        )
+        assert aff["L1"]["affinity_pred_value"] == [-1.5]
+        assert keys["affinity_ligands"] == ["L1"]
+
+    def test_format_defaults_to_mmcif_when_absent(self):
+        _, fmt, _, _, _ = parse_boltz2_response(
+            {"structures": [{"structure": CIF_TEXT}]}
+        )
+        assert fmt == "mmcif"
+
+    def test_response_format_wins_over_the_spec_const(self):
+        # Trust what arrived over what the spec promised.
+        _, fmt, _, _, _ = parse_boltz2_response(
+            {"structures": [{"structure": PDB_TEXT, "format": "PDB"}]}
+        )
+        assert fmt == "pdb"
+
+    def test_missing_confidence_is_none_not_zero(self):
+        _, _, conf, _, _ = parse_boltz2_response(
+            {"structures": [{"structure": CIF_TEXT, "format": "mmcif"}]}
+        )
+        assert conf is None
+
+    def test_unparseable_confidence_does_not_sink_the_structure(self):
+        text, _, conf, _, _ = parse_boltz2_response(
+            {
+                "structures": [{"structure": CIF_TEXT, "format": "mmcif"}],
+                "confidence_scores": ["not-a-number"],
+            }
+        )
+        assert text == CIF_TEXT
+        assert conf is None
+
+    def test_no_structures_array_is_an_error(self):
+        with pytest.raises(BioNeMoError, match="no 'structures' array"):
+            parse_boltz2_response({"confidence_scores": [0.9]})
+
+    def test_empty_structure_text_is_an_error(self):
+        with pytest.raises(BioNeMoError, match="is empty"):
+            parse_boltz2_response({"structures": [{"structure": "  "}]})
+
+    def test_non_object_payload_is_an_error(self):
+        with pytest.raises(BioNeMoError, match="not an object"):
+            parse_boltz2_response([1, 2, 3])

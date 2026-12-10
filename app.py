@@ -14,6 +14,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+import bionemo_client as client
 import chem_filters as cf
 import config as cfg
 import iceberg_io
@@ -295,9 +296,11 @@ def render_sidebar(settings: Settings) -> Settings:
         index=list(cfg.FOLD_BACKENDS).index(settings.fold_backend),
         format_func=lambda b: cfg.FOLD_BACKEND_LABELS.get(b, b),
         help=(
-            "NVIDIA retired hosted ESMFold on 2026-08-24; it now returns 404 "
-            "for every account. OpenFold2 is the hosted replacement. ESMFold "
-            "is kept for a self-hosted BioNeMo NIM."
+            "Boltz-2 is the default: it is live, returns mmCIF, and can also "
+            "predict binding affinity. Hosted ESMFold was retired on "
+            "2026-08-24 (404 for every account). Hosted OpenFold2 currently "
+            "faults server-side with a CUDA error on every request, including "
+            "in NVIDIA's own playground. ESMFold is kept for a self-hosted NIM."
         ),
     )
     settings = settings.with_overrides(fold_backend=backend_choice)
@@ -350,15 +353,97 @@ def execute_live_run(settings: Settings) -> None:
 # --------------------------------------------------------------------------
 
 
+def sequence_folder(settings: Settings, dark: bool) -> None:
+    """Fold an arbitrary sequence: paste it in, get a structure back.
+
+    Separate from the pipeline on purpose. The pipeline's story is built around
+    EGFR and the 1M17 crystal, so a pose-vs-crystal comparison only means
+    something for that target. This is the plain tool: sequence in, structure
+    out, no claims about anything else.
+    """
+    max_len, alphabet = settings.fold_limits
+    with st.expander("Fold your own sequence", expanded=False):
+        st.caption(
+            f"{cfg.FOLD_BACKEND_LABELS.get(settings.fold_backend, settings.fold_backend)}"
+            f" · up to {max_len} residues · sent to NVIDIA-hosted endpoints"
+        )
+        raw = st.text_area(
+            "Amino acid sequence",
+            key="own_sequence",
+            height=120,
+            placeholder="MRPSGTAGAALLALLAALCPASRA…",
+            help="One-letter codes. Whitespace and FASTA headers are stripped.",
+        )
+        go = st.button("Fold sequence", disabled=not settings.api_key)
+        if not settings.api_key:
+            st.caption("Set NVIDIA_API_KEY to enable live folding.")
+
+        if go:
+            try:
+                cleaned = client.validate_sequence(raw, settings.fold_backend)
+            except ValueError as exc:
+                st.error(str(exc))
+                return
+            with st.spinner(f"Folding {len(cleaned)} residues…"):
+                try:
+                    result = client.fold(cleaned, settings)
+                except Exception as exc:
+                    st.error(f"{type(exc).__name__}: {exc}")
+                    return
+            st.session_state["own_fold"] = {
+                "structure": result.pdb,
+                "format": result.structure_format,
+                "confidences": result.per_residue_confidence,
+                "mean": result.mean_confidence,
+                "reported": result.reported_confidence,
+                "length": len(cleaned),
+                "elapsed": result.elapsed_s,
+                "backend": settings.fold_backend,
+            }
+
+        folded = st.session_state.get("own_fold")
+        if not folded:
+            return
+
+        columns = st.columns(4)
+        columns[0].metric("Residues", folded["length"])
+        columns[1].metric("Mean confidence", f"{folded['mean']:.1f}")
+        columns[2].metric(
+            "Model confidence",
+            f"{folded['reported']:.2f}" if folded["reported"] is not None else "n/a",
+        )
+        columns[3].metric("Time", f"{folded['elapsed']:.1f}s")
+        if not folded["confidences"]:
+            st.warning(
+                "No per-residue confidence was found in the returned "
+                f"{folded['format']}, so the cartoon is not confidence-coloured."
+            )
+        show_structure(
+            settings,
+            viz.view_structure_confidence(
+                folded["structure"], folded["confidences"], dark=dark
+            ),
+            molstar_pdb=folded["structure"],
+        )
+        st.download_button(
+            "Download structure",
+            data=folded["structure"],
+            file_name=f"folded.{'cif' if folded['format'] in ('mmcif', 'cif') else 'pdb'}",
+            mime="text/plain",
+        )
+
+
 def tab_fold(run: pipeline.CachedRun, settings: Settings, dark: bool, viewer: str) -> None:
     st.subheader("1 · Fold the target")
     backend = str(run.meta.get("params", {}).get("fold_backend") or settings.fold_backend)
     st.caption(
         f"Hosted **{cfg.FOLD_BACKEND_LABELS.get(backend, backend)}** predicts "
         "the EGFR kinase-domain structure from sequence alone. Per-residue "
-        "confidence is stored in the PDB B-factor column and drives the "
-        "colouring below."
+        "confidence drives the colouring below -- read from the B-factor "
+        "column for PDB output, or `B_iso_or_equiv` for mmCIF."
     )
+
+    sequence_folder(settings, dark)
 
     if not run.esmfold_pdb:
         # ESMFold may be unreachable or the account unentitled. The stage is

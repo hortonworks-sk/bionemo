@@ -40,18 +40,154 @@ RDLogger.DisableLog("rdApp.*")
 _PARSER = PDBParser(QUIET=True)
 
 
-@dataclass(frozen=True)
-class Superposition:
-    """Result of superimposing a mobile structure onto a reference."""
+def is_mmcif(text: str) -> bool:
+    """Detect mmCIF by its own markers rather than trusting a file name.
 
-    rotation: np.ndarray
-    translation: np.ndarray
-    rmsd: float
-    n_atoms: int
+    Boltz-2 returns mmCIF and OpenFold2 returns PDB records, but a cached run
+    may hold either, so the format is sniffed where it is read.
+    """
+    head = text.lstrip()[:4096]
+    return head.startswith("data_") or "_atom_site." in head
 
-    def apply(self, coords: np.ndarray) -> np.ndarray:
-        """Apply the transform, using Bio.PDB's convention: ``X @ R + t``."""
-        return np.asarray(coords, dtype=float) @ self.rotation + self.translation
+
+def atom_site_rows(text: str) -> tuple[list[str], list[list[str]]]:
+    """Read an mmCIF ``_atom_site`` loop into its column names and rows.
+
+    mmCIF is a tagged loop format: the header names its columns in order, and
+    rows are whitespace-delimited. Reading it directly rather than through
+    ``Bio.PDB.MMCIFParser`` is deliberate -- that parser requires columns such
+    as ``label_alt_id`` that a minimally-written file may omit, and we do not
+    control what the folding service emits.
+    """
+    columns: list[str] = []
+    rows: list[list[str]] = []
+    state = "scan"
+    for raw in text.splitlines():
+        line = raw.strip()
+        if state == "scan":
+            if line.startswith("_atom_site."):
+                columns = [line.split(".", 1)[1].split()[0]]
+                state = "header"
+            continue
+        if state == "header":
+            if line.startswith("_atom_site."):
+                columns.append(line.split(".", 1)[1].split()[0])
+                continue
+            state = "rows"
+        if state == "rows":
+            if not line or line[0] in "#_" or line.startswith(("loop_", "data_")):
+                break
+            fields = line.split()
+            if len(fields) == len(columns):
+                rows.append(fields)
+    return columns, rows
+
+
+def to_pdb(text: str) -> str:
+    """Convert mmCIF to PDB ATOM/HETATM records; pass PDB text through.
+
+    This exists for exactly one reason: DiffDock's ``protein`` field takes PDB
+    text and has no mmCIF option. mmCIF is the richer format and remains the
+    canonical stored artifact -- 3Dmol.js renders it directly -- so the
+    conversion happens only at the docking boundary, where it is forced on us.
+
+    PDB's fixed-width records cannot express more than 99,999 atoms, 9,999
+    residues per chain, or multi-character chain ids. A structure beyond those
+    limits raises rather than silently writing corrupt columns.
+    """
+    if not is_mmcif(text):
+        return text
+
+    columns, rows = atom_site_rows(text)
+    if not rows:
+        raise ValueError("mmCIF has no readable _atom_site rows to convert.")
+
+    def column(*names: str) -> int:
+        for name in names:
+            if name in columns:
+                return columns.index(name)
+        return -1
+
+    i_group = column("group_PDB")
+    i_serial = column("id")
+    i_name = column("label_atom_id", "auth_atom_id")
+    i_alt = column("label_alt_id")
+    i_res = column("label_comp_id", "auth_comp_id")
+    i_chain = column("auth_asym_id", "label_asym_id")
+    i_seq = column("auth_seq_id", "label_seq_id")
+    i_x, i_y, i_z = column("Cartn_x"), column("Cartn_y"), column("Cartn_z")
+    i_occ = column("occupancy")
+    i_b = column("B_iso_or_equiv")
+    i_elem = column("type_symbol")
+
+    if min(i_name, i_res, i_chain, i_seq, i_x, i_y, i_z) < 0:
+        raise ValueError(
+            "mmCIF _atom_site loop is missing columns required to write PDB "
+            f"records. Found: {sorted(columns)}"
+        )
+
+    def field(row: list[str], index: int, default: str = "") -> str:
+        if index < 0:
+            return default
+        value = row[index].strip().strip("\"'")
+        return default if value in (".", "?") else value
+
+    lines: list[str] = []
+    for position, row in enumerate(rows, start=1):
+        record = field(row, i_group, "ATOM").upper()
+        if record not in ("ATOM", "HETATM"):
+            record = "ATOM"
+        try:
+            serial = int(field(row, i_serial, str(position)))
+        except ValueError:
+            serial = position
+        name = field(row, i_name)
+        altloc = field(row, i_alt)[:1]
+        resname = field(row, i_res)[:3]
+        chain = field(row, i_chain, "A")
+        element = field(row, i_elem)
+
+        if len(chain) > 1:
+            raise ValueError(
+                f"Chain id {chain!r} needs more than one character, which PDB "
+                f"records cannot express. Dock this structure as mmCIF-native "
+                f"or rename the chains."
+            )
+        try:
+            resseq = int(field(row, i_seq, "0"))
+        except ValueError:
+            resseq = 0
+        if not -999 <= resseq <= 9999 or serial > 99_999:
+            raise ValueError(
+                "Structure exceeds PDB's fixed-width limits (99,999 atoms / "
+                "9,999 residues), so it cannot be converted for docking."
+            )
+        try:
+            x, y, z = (float(row[i_x]), float(row[i_y]), float(row[i_z]))
+        except (ValueError, IndexError):
+            continue
+        try:
+            occupancy = float(field(row, i_occ, "1.00"))
+        except ValueError:
+            occupancy = 1.0
+        try:
+            bfactor = float(field(row, i_b, "0.00"))
+        except ValueError:
+            bfactor = 0.0
+
+        # PDB atom names are element-aligned: a one-letter element starts in
+        # column 14, so " CA " not "CA  ". Four-character names fill the field.
+        atom_name = name if len(name) >= 4 else f" {name:<3}"
+
+        lines.append(
+            f"{record:<6}{serial:>5} {atom_name:<4}{altloc:1}{resname:>3}"
+            f" {chain:1}{resseq:>4}    "
+            f"{x:8.3f}{y:8.3f}{z:8.3f}{occupancy:6.2f}{bfactor:6.2f}"
+            f"          {element:>2}"
+        )
+
+    lines.append("END")
+    return "\n".join(lines) + "\n"
 
 
 # --------------------------------------------------------------------------
@@ -280,13 +416,31 @@ def sequence_from_fasta(fasta_text: str) -> str:
     return "".join(seq)
 
 
+@dataclass(frozen=True)
+class Superposition:
+    """Result of superimposing a mobile structure onto a reference."""
+
+    rotation: np.ndarray
+    translation: np.ndarray
+    rmsd: float
+    n_atoms: int
+
+    def apply(self, coords: np.ndarray) -> np.ndarray:
+        """Apply the transform, using Bio.PDB's convention: ``X @ R + t``."""
+        return np.asarray(coords, dtype=float) @ self.rotation + self.translation
+
+
 # --------------------------------------------------------------------------
 # Superposition
 # --------------------------------------------------------------------------
 
 
 def _parse(pdb_text: str, name: str = "s") -> Structure:
-    return _PARSER.get_structure(name, io.StringIO(pdb_text))
+    """Parse either format. mmCIF is detected from the text, not declared."""
+    # One code path: mmCIF is converted to PDB records first, so there is a
+    # single parser to reason about and no dependency on Bio's stricter mmCIF
+    # column requirements.
+    return _PARSER.get_structure(name, io.StringIO(to_pdb(pdb_text)))
 
 
 def _ca_residues(pdb_text: str, chain: str | None = None):

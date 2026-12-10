@@ -222,26 +222,96 @@ would need mmCIF handling, which this project does not have.
 drops the `esmfold` receptor from docking, and the Fold tab falls back to the
 experimental structure — stages 2-5 are unaffected.
 
-**Not verifiable without a live key** — the code reads every documented spelling
-and records which one it saw in `run_meta.json` under
+### DiffDock takes the receptor inline, so the receptor is cropped to the pocket
+
+Hosted DiffDock rejects a large request body with an opaque `HTTP 500` and no
+message about size. Measured against the live endpoint:
+
+| Receptor | ATOM lines | Request | Result |
+|---|---|---|---|
+| 1M17 chain A, whole | 2512 | ~201 KiB | **HTTP 500**, 5/5 attempts |
+| First 60 residues | 463 | ~35 KiB | **200**, 1 pose, confidence returned |
+
+The fix is also the scientifically correct input: DiffDock needs the binding
+site, not the whole kinase domain. `structure_utils.fit_receptor_to_budget`
+keeps **whole residues with any atom within radius R of the `AQ4` crystal
+ligand**, trying `DOCK_POCKET_RADII` largest-first until the serialized body
+fits `DOCK_MAX_REQUEST_BYTES` (default 150 000). On 1M17 that lands on 22 Å —
+204 residues, ~138 KiB. A receptor small enough to fit is sent whole and not
+cropped at all. Measured crop sizes:
+
+```
+ radius   residues   ATOM lines   request
+   30 A      290        2339      187 KiB
+   25 A      243        1964      158 KiB
+   22 A      204        1646      134 KiB   <- selected
+   18 A      161        1298      106 KiB
+   14 A      114         921       77 KiB
+   10 A       64         506       44 KiB
+```
+
+**The predicted model is superimposed onto the crystal *before* docking**, not
+afterwards. One transform on the receptor instead of one per pose, it lets the
+same crystal-ligand coordinates locate the pocket in both receptors, and poses
+from either receptor come back already in the crystal frame, so their
+pose-vs-crystal RMSDs are directly comparable. The CA RMSD and the number of
+aligned residues are recorded in `run_meta.json` under `receptors` and shown in
+the Dock tab.
+
+Each receptor block actually sent is persisted as
+`results/receptor_<name>.pdb`, and the Dock tab renders that file rather than
+rebuilding the crop — what you see is what was docked into.
+
+### Response schemas: verified live
+
+Confirmed from real responses (`smoke_test.py --dump-raw`), not from docs:
+
+- **MolMIM** returns `molecules` as a **JSON-encoded string** of
+  `{sample, score}` objects, with `score_type: "QED"`. The plain
+  `generated: [smiles]` shape the self-hosted NIM docs describe is also handled.
+- **DiffDock** returns `ligand_positions` (list of SDF strings) and
+  `position_confidence` (list of float), plus `status`. The `docked_ligand` /
+  `pose_confidence` spelling from the hosted model card is also handled.
+
+**Still not verifiable without further live work** — the code reads every
+documented spelling and records which one it saw in `run_meta.json` under
 `observed_response_schemas`:
 
-- **OpenFold2's response**, confirmed only from its published OpenAPI spec, not
-  from a live call. The parser reads
-  `structures_in_ranked_order[0].structure` and falls back to the ESMFold
-  shapes. Whether the hosted endpoint runs its own MSA search when no
-  `alignments` are supplied is also unconfirmed — it may affect quality.
-- **DiffDock's response field names.** The self-hosted docs and NVIDIA's
-  notebooks use `ligand_positions` / `position_confidence`; the hosted model
-  card says `docked_ligand` / `pose_confidence`. Both are handled.
-- **Whether any of the three ever returns 202.** Only AlphaFold2's page
-  documents the polling pattern. We implement it defensively.
-- **Actual free-tier rate and credit limits**, and DiffDock's max payload size.
+- **OpenFold2's response shape.** The endpoint currently fails server-side (see
+  below), so the parser's `structures_in_ranked_order[0].structure` reading
+  comes from the published OpenAPI spec only. Whether the hosted endpoint runs
+  its own MSA search when no `alignments` are supplied is also unconfirmed — it
+  may affect quality.
+- **Whether any of the endpoints ever returns 202.** Only AlphaFold2's page
+  documents the polling pattern. We implement it defensively; every live call
+  so far has been synchronous.
+- **Actual free-tier rate and credit limits.**
+- **DiffDock's exact payload ceiling.** Bracketed between 35 KiB (works) and
+  201 KiB (fails); 138 KiB is below the default budget but has not itself been
+  confirmed against the live endpoint.
 - **Whether hosted MolMIM accepts `min_similarity` above 0.7.** The hosted spec
   says 0–1; the self-hosted docs cap it at 0.7. The default is 0.5, inside both.
 
-Run `python smoke_test.py --dump-raw` once and the first four of these resolve
-from the saved responses.
+### Hosted OpenFold2 is currently failing server-side
+
+Every call, including a 73-byte request with a 33-residue sequence, returns:
+
+```
+HTTP 500 {"error":"Internal Server Error, at /biology/openfold/openfold2/
+predict-structure-from-msa-and-template: CUDA error: unspecified
+launch failure ..."}
+```
+
+Deterministic across 5 retries. This is a GPU fault inside NVIDIA's deployment,
+not a payload, auth or schema problem on our side — there is nothing to fix
+here, and no workaround from the client. Because stage 1 is non-fatal the rest
+of the pipeline runs regardless: the Fold tab falls back to the experimental
+`1M17` structure (labelled as such, with a note that crystallographic B-factors
+are not prediction confidence) and docking uses the experimental receptor.
+
+If it stays broken, `FOLD_BACKEND=esmfold` points stage 1 at a self-hosted NIM,
+and Boltz-2 / OpenFold3 are the hosted alternates — both return mmCIF, which
+this project does not yet parse.
 
 ## Layout
 
@@ -249,7 +319,7 @@ from the saved responses.
 config.py            env-driven settings; importing it never needs a key
 bionemo_client.py    HTTP: auth, 202/302 handling, backoff; one fn per endpoint
 chem_filters.py      RDKit descriptors, dedupe, Lipinski
-structure_utils.py   PDB surgery, sequence-aligned superposition, pose RMSD
+structure_utils.py   PDB surgery, pocket cropping, superposition, pose RMSD
 viz.py               every figure and viewer helper (no Streamlit imports)
 pipeline.py          stateless stages + RunStore caching + orchestration
 iceberg_io.py        optional Iceberg sink; skips cleanly off-platform

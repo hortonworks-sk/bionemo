@@ -11,6 +11,7 @@ import chem_filters as cf
 import config as cfg
 import structure_utils as su
 import viz
+from conftest import MINI_PDB
 
 ERLOTINIB = cfg.SEED_SMILES["erlotinib"]
 GEFITINIB = cfg.SEED_SMILES["gefitinib"]
@@ -451,3 +452,101 @@ class TestHtmlComponents:
         assert "<div" in viz.view_structure_confidence(structure, [85.0, 70.0])
         assert "<div" in viz.view_overlay(structure, structure)
         assert "<div" in viz.view_complex(structure, su.smiles_to_sdf("CCO"))
+
+
+class TestCoordsFromBlock:
+    def test_reads_atom_and_hetatm_coordinates(self):
+        coords = su.coords_from_block(MINI_PDB)
+        assert coords.shape == (19, 3)
+        assert coords[0].tolist() == [10.0, 10.0, 10.0]
+
+    def test_ignores_non_coordinate_records(self):
+        assert su.coords_from_block("REMARK nothing here\nEND\n").shape == (0, 3)
+
+    def test_skips_malformed_coordinate_fields(self):
+        broken = "ATOM      1  N   MET A   1      ??????  10.000  10.000\n"
+        assert su.coords_from_block(broken).shape == (0, 3)
+
+
+class TestExtractPocket:
+    #: Closest approach from the LIG HETATM to each residue, measured:
+    #: GLY 4 12.58 A, THR 3 13.04 A, LYS 2 15.84 A, MET 1 17.49 A. So a radius
+    #: sweep brings them in one at a time, which is what these tests lean on.
+    def _residues(self, block):
+        return sorted(
+            {line[17:27].strip() for line in block.splitlines() if line.startswith("ATOM")}
+        )
+
+    def test_keeps_only_residues_in_range(self):
+        ref = su.coords_from_block(su.extract_hetatm(MINI_PDB, "LIG", "A"))
+        near = su.extract_pocket(MINI_PDB, ref, radius=13.0, chain="A")
+        far = su.extract_pocket(MINI_PDB, ref, radius=30.0, chain="A")
+        assert self._residues(near) == ["GLY A   4"]
+        assert len(self._residues(far)) == 4
+
+    def test_keeps_residues_whole(self):
+        # GLY 4's CA is the closest atom to the ligand; a residue in range must
+        # contribute every one of its atoms, not just the ones within radius.
+        ref = su.coords_from_block(su.extract_hetatm(MINI_PDB, "LIG", "A"))
+        block = su.extract_pocket(MINI_PDB, ref, radius=13.0, chain="A")
+        gly = [l for l in block.splitlines() if l[17:27].strip().startswith("GLY")]
+        assert len(gly) == 4
+
+    def test_drops_hetatm_so_the_crop_is_a_clean_receptor(self):
+        ref = su.coords_from_block(su.extract_hetatm(MINI_PDB, "LIG", "A"))
+        block = su.extract_pocket(MINI_PDB, ref, radius=30.0, chain="A")
+        assert "HETATM" not in block
+        assert "HOH" not in block
+
+    def test_empty_reference_is_rejected(self):
+        with pytest.raises(ValueError, match="reference coordinates"):
+            su.extract_pocket(MINI_PDB, np.empty((0, 3)), radius=10.0)
+
+    def test_nothing_in_range_is_an_error_not_an_empty_receptor(self):
+        far_away = np.array([[500.0, 500.0, 500.0]])
+        with pytest.raises(ValueError, match="No residues found"):
+            su.extract_pocket(MINI_PDB, far_away, radius=5.0)
+
+
+class TestFitReceptorToBudget:
+    def _ref(self):
+        return su.coords_from_block(su.extract_hetatm(MINI_PDB, "LIG", "A"))
+
+    def test_small_receptor_is_sent_whole(self):
+        crop = su.fit_receptor_to_budget(MINI_PDB, self._ref(), max_bytes=100_000)
+        assert crop.cropped is False
+        assert crop.radius == float("inf")
+        assert crop.n_residues == 4
+        assert "HETATM" not in crop.pdb
+
+    def test_overhead_counts_towards_the_budget(self):
+        whole = su.atom_records_only(MINI_PDB, "A")
+        # Just big enough for the receptor alone, but not with the ligand too.
+        crop = su.fit_receptor_to_budget(
+            MINI_PDB, self._ref(), overhead_bytes=500, max_bytes=len(whole) + 100,
+            radii=(30.0, 13.0),
+        )
+        assert crop.cropped is True
+        assert crop.request_bytes <= len(whole) + 100
+
+    def test_picks_the_largest_radius_that_fits(self):
+        wide = su.extract_pocket(MINI_PDB, self._ref(), 30.0, "A")
+        budget = len(wide) - 10
+        crop = su.fit_receptor_to_budget(
+            MINI_PDB, self._ref(), max_bytes=budget, radii=(30.0, 16.0, 13.0),
+        )
+        assert crop.cropped is True
+        assert crop.radius == 16.0
+        assert crop.request_bytes <= budget
+
+    def test_reported_size_matches_the_block_it_returns(self):
+        crop = su.fit_receptor_to_budget(
+            MINI_PDB, self._ref(), overhead_bytes=64, max_bytes=100_000
+        )
+        assert crop.request_bytes == len(crop.pdb) + 64
+
+    def test_impossible_budget_raises_rather_than_sending_a_doomed_request(self):
+        with pytest.raises(ValueError, match="Could not crop"):
+            su.fit_receptor_to_budget(
+                MINI_PDB, self._ref(), max_bytes=10, radii=(30.0, 13.0)
+            )

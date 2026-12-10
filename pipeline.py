@@ -78,6 +78,10 @@ class CachedRun:
     experimental_pdb: str | None = None
     esmfold_pdb: str | None = None
     crystal_ligand_pdb: str | None = None
+    #: The receptor blocks actually sent to DiffDock, keyed by receptor name.
+    #: Rendering these rather than rebuilding them keeps the Dock tab honest:
+    #: what you see is what was docked into, pocket crop and all.
+    receptor_pdbs: dict[str, str] = field(default_factory=dict)
     generated: pd.DataFrame | None = None
     filtered: pd.DataFrame | None = None
     hits: pd.DataFrame | None = None
@@ -123,6 +127,10 @@ class RunStore:
     TARGET_PDB = "target.pdb"
     ESMFOLD_PDB = "esmfold.pdb"
     CRYSTAL_LIGAND_PDB = "crystal_ligand.pdb"
+    #: The receptor block actually sent to DiffDock, per receptor name. Stored
+    #: so the Dock tab renders exactly what was docked into rather than
+    #: reconstructing it and risking a mismatch.
+    RECEPTOR_PDB = "receptor_{name}.pdb"
     GENERATED = "generated.parquet"
     FILTERED = "filtered.parquet"
     HITS = "hits.parquet"
@@ -194,6 +202,18 @@ class RunStore:
             return {}
         return data if isinstance(data, dict) else {}
 
+    def read_receptors(self) -> dict[str, str]:
+        """Every persisted receptor block, keyed by receptor name."""
+        found: dict[str, str] = {}
+        prefix, suffix = self.RECEPTOR_PDB.split("{name}")
+        if not self.dir.exists():
+            return found
+        for path in sorted(self.dir.glob(f"{prefix}*{suffix}")):
+            name = path.name[len(prefix) : len(path.name) - len(suffix)]
+            if name:
+                found[name] = path.read_text(encoding="utf-8")
+        return found
+
     def load(self) -> CachedRun:
         return CachedRun(
             meta=self.read_json(self.META),
@@ -205,6 +225,7 @@ class RunStore:
             experimental_pdb=self.read_text(self.TARGET_PDB),
             esmfold_pdb=self.read_text(self.ESMFOLD_PDB),
             crystal_ligand_pdb=self.read_text(self.CRYSTAL_LIGAND_PDB),
+            receptor_pdbs=self.read_receptors(),
             generated=self.read_frame(self.GENERATED),
             filtered=self.read_frame(self.FILTERED),
             hits=self.read_frame(self.HITS),
@@ -474,6 +495,7 @@ def run_pipeline(
     timings: dict[str, float] = {}
     raw_keys: dict[str, object] = {}
     errors: list[str] = []
+    receptor_meta: dict[str, dict[str, object]] = {}
     started = time.monotonic()
     session = requests.Session()
 
@@ -554,23 +576,84 @@ def run_pipeline(
         # -- stage 4: dock ----------------------------------------------
         hits = stage_rank([])
         if do_dock:
+            selected = cf.select_for_docking(kept, settings.dock_top_n)
+
+            # Hosted DiffDock takes the receptor inline, and the full kinase
+            # domain is too big for it (measured: ~201 KiB -> HTTP 500, every
+            # time). Crop to the binding pocket, which is the better input
+            # anyway: DiffDock needs the site, not the whole domain.
+            pocket_ref = su.coords_from_block(crystal_ligand or "")
+            # Headroom for the ligand SDF and JSON parameters in the same body.
+            overhead = 8_192
             receptors: dict[str, str] = {}
-            transforms: dict[str, su.Superposition] = {}
+
+            def add_receptor(name: str, pdb_text: str, chain: str | None) -> None:
+                if pocket_ref.size == 0:
+                    whole = su.atom_records_only(pdb_text, chain)
+                    receptors[name] = whole
+                    receptor_meta[name] = {
+                        "cropped": False, "radius_a": None,
+                        "request_bytes": len(whole) + overhead,
+                        "note": "No crystal ligand found, so the receptor "
+                                "could not be cropped to the pocket.",
+                    }
+                    return
+                crop = su.fit_receptor_to_budget(
+                    pdb_text,
+                    pocket_ref,
+                    overhead_bytes=overhead,
+                    max_bytes=settings.dock_max_request_bytes,
+                    radii=settings.dock_pocket_radii,
+                    chain=chain,
+                )
+                receptors[name] = crop.pdb
+                receptor_meta[name] = {
+                    "cropped": crop.cropped,
+                    "radius_a": None if crop.radius == float("inf") else crop.radius,
+                    "n_residues": crop.n_residues,
+                    "request_bytes": crop.request_bytes,
+                }
 
             if cfg.RECEPTOR_EXPERIMENTAL in settings.dock_receptors:
-                receptors[cfg.RECEPTOR_EXPERIMENTAL] = su.atom_records_only(
-                    experimental_pdb, cfg.TARGET_CHAIN
-                )
-            if cfg.RECEPTOR_ESMFOLD in settings.dock_receptors and fold_result:
-                receptors[cfg.RECEPTOR_ESMFOLD] = su.atom_records_only(fold_result.pdb)
-                # Poses docked into the predicted model live in its own frame;
-                # record the transform so they can be compared with the crystal.
                 try:
-                    transforms[cfg.RECEPTOR_ESMFOLD] = su.ca_superimpose(
+                    add_receptor(
+                        cfg.RECEPTOR_EXPERIMENTAL, experimental_pdb, cfg.TARGET_CHAIN
+                    )
+                except ValueError as exc:
+                    errors.append(f"Could not prepare the experimental receptor: {exc}")
+
+            if cfg.RECEPTOR_ESMFOLD in settings.dock_receptors and fold_result:
+                # The predicted model is in its own coordinate frame. Move it
+                # into the crystal frame *before* docking rather than
+                # transforming poses afterwards: one transform instead of many,
+                # and it lets the same crystal-ligand coordinates locate the
+                # pocket in both receptors.
+                try:
+                    superposition = su.ca_superimpose(
                         experimental_pdb, fold_result.pdb, cfg.TARGET_CHAIN, None
                     )
                 except ValueError as exc:
-                    errors.append(f"Could not superimpose ESMFold onto crystal: {exc}")
+                    errors.append(
+                        f"Could not superimpose the predicted model onto "
+                        f"{cfg.TARGET_PDB_ID} ({exc}), so it was left out of "
+                        f"docking -- its pocket cannot be located and its poses "
+                        f"would not be comparable with the crystal."
+                    )
+                else:
+                    aligned = su.transform_pdb(fold_result.pdb, superposition)
+                    try:
+                        add_receptor(cfg.RECEPTOR_ESMFOLD, aligned, None)
+                    except ValueError as exc:
+                        errors.append(
+                            f"Could not prepare the predicted receptor: {exc}"
+                        )
+                    else:
+                        receptor_meta[cfg.RECEPTOR_ESMFOLD]["superposition_rmsd"] = (
+                            superposition.rmsd
+                        )
+                        receptor_meta[cfg.RECEPTOR_ESMFOLD]["n_aligned_ca"] = (
+                            superposition.n_atoms
+                        )
 
             if not receptors:
                 raise RuntimeError(
@@ -578,14 +661,26 @@ def run_pipeline(
                     "experimental receptor with --receptors experimental."
                 )
 
-            selected = cf.select_for_docking(kept, settings.dock_top_n)
+            for name, pdb_text in receptors.items():
+                store.write_text(RunStore.RECEPTOR_PDB.format(name=name), pdb_text)
+            for name, info in receptor_meta.items():
+                radius = info.get("radius_a")
+                progress(
+                    "Dock", 0.05,
+                    f"{name} receptor: "
+                    + (f"pocket {radius:.0f} A" if radius else "full chain")
+                    + f", {info.get('request_bytes', 0) // 1024} KiB request",
+                )
+
             t0 = time.monotonic()
             dock_rows, dock_keys = stage_dock(
                 receptors,
                 selected,
                 settings,
                 crystal_ligand_block=crystal_ligand or None,
-                frame_transforms=transforms,
+                # Both receptors are already in the crystal frame, so poses come
+                # back directly comparable and need no further transform.
+                frame_transforms=None,
                 session=session,
                 progress=progress,
                 store=store,
@@ -598,10 +693,6 @@ def run_pipeline(
             hits = stage_rank(dock_rows)
             timings["Rank"] = time.monotonic() - t0
 
-            if cfg.RECEPTOR_ESMFOLD in transforms:
-                raw_keys["esmfold_vs_crystal_rmsd"] = transforms[
-                    cfg.RECEPTOR_ESMFOLD
-                ].rmsd
 
         store.write_frame(RunStore.HITS, hits)
         progress("Rank", 1.0, f"{len(hits)} ranked results")
@@ -619,6 +710,7 @@ def run_pipeline(
         "sequence_length": len(sequence),
         "mean_confidence": fold_result.mean_confidence if fold_result else None,
         "fold_available": fold_result is not None,
+        "receptors": receptor_meta,
         "observed_response_schemas": raw_keys,
         "versions": _versions(),
         "errors": errors,

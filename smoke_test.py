@@ -134,13 +134,42 @@ def check_diffdock(
             protein = su.atom_records_only(
                 pipeline.fetch_target_pdb(cfg.TARGET_PDB_ID), cfg.TARGET_CHAIN
             )
-        if max_residues:
-            protein = su.truncate_to_residues(protein, max_residues)
         ligand = su.smiles_to_sdf(TINY_SMILES)
 
+        if max_residues:
+            protein = su.truncate_to_residues(protein, max_residues)
+            how = f"first {max_residues} residues"
+        else:
+            # The real path: crop to the binding pocket so the body fits.
+            raw = (
+                pdb_path.read_text(encoding="utf-8")
+                if pdb_path.exists()
+                else protein
+            )
+            ref = su.coords_from_block(
+                su.extract_hetatm(raw, cfg.CRYSTAL_LIGAND_RESNAME, cfg.TARGET_CHAIN)
+            )
+            if ref.size:
+                crop = su.fit_receptor_to_budget(
+                    raw,
+                    ref,
+                    overhead_bytes=len(ligand) + 1024,
+                    max_bytes=settings.dock_max_request_bytes,
+                    radii=settings.dock_pocket_radii,
+                    chain=cfg.TARGET_CHAIN,
+                )
+                protein = crop.pdb
+                how = (
+                    f"{crop.radius:.0f} A pocket, {crop.n_residues} residues"
+                    if crop.cropped
+                    else f"full chain, {crop.n_residues} residues"
+                )
+            else:
+                how = "full chain (no crystal ligand to centre a pocket on)"
+
         print(
-            f"        protein {protein.count(chr(10))} ATOM lines, "
-            f"request ~{len(protein) // 1024} KiB"
+            f"        protein {protein.count(chr(10))} ATOM lines "
+            f"({how}), request ~{(len(protein) + len(ligand)) // 1024} KiB"
         )
 
         body = {

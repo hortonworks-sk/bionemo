@@ -173,6 +173,16 @@ class Settings:
     dock_time_divisions: int = 20
     dock_steps: int = 18
     dock_receptors: tuple[str, ...] = ALL_RECEPTORS
+    #: Hosted DiffDock takes the receptor inline and rejects large bodies with
+    #: an opaque HTTP 500. Measured on 1M17: the full 312-residue chain A is a
+    #: ~201 KiB request and fails every time; a 60-residue slice at ~35 KiB
+    #: succeeds. We therefore crop the receptor to the binding pocket and keep
+    #: the serialized body under this budget.
+    dock_max_request_bytes: int = 150_000
+    #: Radii tried in order, largest first, until the request fits the budget.
+    #: 18 A around the AQ4 site is ~161 residues / ~106 KiB on 1M17, which
+    #: covers the pocket and its second shell with room to spare.
+    dock_pocket_radii: tuple[float, ...] = (22.0, 20.0, 18.0, 16.0, 14.0, 12.0, 10.0)
 
     # --- app --------------------------------------------------------------
     viewer: str = VIEWER_PY3DMOL
@@ -263,6 +273,8 @@ class Settings:
                 "time_divisions": self.dock_time_divisions,
                 "steps": self.dock_steps,
                 "receptors": list(self.dock_receptors),
+                "max_request_bytes": self.dock_max_request_bytes,
+                "pocket_radii": list(self.dock_pocket_radii),
             },
             "viewer": self.viewer,
             "iceberg_table": self.iceberg_table if self.iceberg_configured else None,
@@ -270,6 +282,22 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        radii_raw = _env_str(
+            "DOCK_POCKET_RADII",
+            ",".join(str(r) for r in cls.dock_pocket_radii),
+        )
+        try:
+            pocket_radii = tuple(
+                sorted(
+                    (float(part) for part in radii_raw.split(",") if part.strip()),
+                    reverse=True,
+                )
+            )
+        except ValueError:
+            pocket_radii = cls.dock_pocket_radii
+        if not pocket_radii:
+            pocket_radii = cls.dock_pocket_radii
+
         receptors_raw = _env_str("DOCK_RECEPTORS", ",".join(ALL_RECEPTORS))
         receptors = tuple(
             r.strip().lower()
@@ -318,6 +346,10 @@ class Settings:
             ),
             dock_steps=_env_int("DOCK_STEPS", cls.dock_steps),
             dock_receptors=receptors,
+            dock_max_request_bytes=_env_int(
+                "DOCK_MAX_REQUEST_BYTES", cls.dock_max_request_bytes
+            ),
+            dock_pocket_radii=pocket_radii,
             viewer=viewer,
             cdw_connection_name=os.environ.get("CDW_CONNECTION_NAME") or None,
             iceberg_table=_env_str("ICEBERG_TABLE", cls.iceberg_table),

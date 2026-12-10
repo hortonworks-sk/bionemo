@@ -267,6 +267,135 @@ class TestFoldFailureIsNonFatal:
             )
 
 
+class TestReceptorPreparation:
+    """Hosted DiffDock takes the receptor inline and rejects large bodies.
+
+    Measured on 1M17: the full 312-residue chain A is a ~201 KiB request and
+    returns HTTP 500 every time, while a 60-residue slice at ~35 KiB succeeds.
+    So the run crops the receptor to the binding pocket, and these tests pin
+    that behaviour down -- including the frame handling, which is what makes
+    the two receptors' pose numbers comparable.
+    """
+
+    @staticmethod
+    def _with_crystal_ligand(mini_pdb: str) -> str:
+        # The fixture's HETATM is named LIG; the pipeline looks for AQ4, the
+        # real 1M17 crystal ligand (which is erlotinib itself).
+        return mini_pdb.replace("LIG A 102", f"{cfg.CRYSTAL_LIGAND_RESNAME} A 102")
+
+    def _register(self, settings, pdb: str) -> None:
+        responses.get(
+            cfg.RCSB_FASTA_URL.format(pdb_id=cfg.TARGET_PDB_ID),
+            body=">1M17_1|Chain A" + chr(10) + "MKTG" + chr(10), status=200,
+        )
+        responses.get(
+            cfg.RCSB_PDB_URL.format(pdb_id=cfg.TARGET_PDB_ID), body=pdb, status=200,
+        )
+        responses.post(
+            settings.fold_url,
+            json={"structures_in_ranked_order": [{"structure": pdb, "confidence": 88.0}]},
+            status=200,
+        )
+        responses.post(
+            settings.molmim_url,
+            json={"molecules": json.dumps([{"sample": "CCO", "score": 0.5}])},
+            status=200,
+        )
+        responses.post(
+            settings.diffdock_url,
+            json={"ligand_positions": [SDF_TEXT], "position_confidence": [0.4]},
+            status=200,
+        )
+
+    @responses.activate
+    def test_receptor_is_cropped_to_the_pocket_to_fit_the_budget(
+        self, settings, mini_pdb
+    ):
+        pdb = self._with_crystal_ligand(mini_pdb)
+        self._register(settings, pdb)
+
+        # A budget the whole chain cannot fit, so cropping has to engage.
+        report = pipeline.run_pipeline(
+            settings.with_overrides(dock_top_n=1, dock_max_request_bytes=9_000),
+            progress=lambda *a: None,
+        )
+
+        info = report.meta["receptors"][cfg.RECEPTOR_EXPERIMENTAL]
+        assert info["cropped"] is True
+        assert info["radius_a"] == 14.0
+        assert info["request_bytes"] <= 9_000
+        # Only the residues near the ligand survived.
+        assert info["n_residues"] == 2
+
+    @responses.activate
+    def test_a_receptor_that_fits_is_sent_whole(self, settings, mini_pdb):
+        pdb = self._with_crystal_ligand(mini_pdb)
+        self._register(settings, pdb)
+
+        report = pipeline.run_pipeline(
+            settings.with_overrides(dock_top_n=1), progress=lambda *a: None
+        )
+
+        info = report.meta["receptors"][cfg.RECEPTOR_EXPERIMENTAL]
+        assert info["cropped"] is False
+        assert info["radius_a"] is None
+
+    @responses.activate
+    def test_the_docked_receptor_block_is_persisted_for_the_viewer(
+        self, settings, mini_pdb
+    ):
+        pdb = self._with_crystal_ligand(mini_pdb)
+        self._register(settings, pdb)
+
+        pipeline.run_pipeline(
+            settings.with_overrides(dock_top_n=1, dock_max_request_bytes=9_000),
+            progress=lambda *a: None,
+        )
+
+        run = pipeline.RunStore(settings.results_dir).load()
+        # Both receptors were docked into, so both blocks must be readable back
+        # -- the Dock tab renders these rather than rebuilding the crop.
+        assert set(run.receptor_pdbs) == {
+            cfg.RECEPTOR_EXPERIMENTAL, cfg.RECEPTOR_ESMFOLD,
+        }
+        for name, block in run.receptor_pdbs.items():
+            assert "ATOM" in block, name
+            assert "HETATM" not in block, name
+
+    @responses.activate
+    def test_the_predicted_model_is_aligned_before_docking_not_after(
+        self, settings, mini_pdb
+    ):
+        pdb = self._with_crystal_ligand(mini_pdb)
+        self._register(settings, pdb)
+
+        report = pipeline.run_pipeline(
+            settings.with_overrides(dock_top_n=1), progress=lambda *a: None
+        )
+
+        info = report.meta["receptors"][cfg.RECEPTOR_ESMFOLD]
+        # The mocked prediction *is* the crystal, so superimposing it is the
+        # identity and the RMSD must be ~0 over all four CA atoms.
+        assert info["superposition_rmsd"] == pytest.approx(0.0, abs=1e-6)
+        assert info["n_aligned_ca"] == 4
+
+    @responses.activate
+    def test_no_crystal_ligand_falls_back_to_the_whole_chain_and_says_so(
+        self, settings, mini_pdb
+    ):
+        # mini_pdb's het group is LIG, not AQ4, so there is nothing to centre a
+        # pocket on. Dropping the receptor would be worse than sending it whole.
+        self._register(settings, mini_pdb)
+
+        report = pipeline.run_pipeline(
+            settings.with_overrides(dock_top_n=1), progress=lambda *a: None
+        )
+
+        info = report.meta["receptors"][cfg.RECEPTOR_EXPERIMENTAL]
+        assert info["cropped"] is False
+        assert "could not be cropped" in info["note"]
+
+
 class TestStageRank:
     def test_sorts_by_confidence_and_numbers_from_one(self):
         rows = [

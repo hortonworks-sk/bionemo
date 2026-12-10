@@ -753,14 +753,31 @@ def tab_dock(run: pipeline.CachedRun, dark: bool) -> None:
         st.warning("This result carries no pose geometry.")
         return
 
-    receptor_pdb = (
-        su.atom_records_only(run.experimental_pdb or "", cfg.TARGET_CHAIN)
-        if receptor == cfg.RECEPTOR_EXPERIMENTAL
-        else su.atom_records_only(run.esmfold_pdb or "")
-    )
+    # Prefer the receptor block the run actually sent to DiffDock -- it is
+    # pocket-cropped and, for the predicted model, already in the crystal
+    # frame, so poses sit in it correctly. Older caches have no such file, so
+    # fall back to rebuilding it from the full structure.
+    receptor_pdb = run.receptor_pdbs.get(receptor, "")
+    if not receptor_pdb.strip():
+        receptor_pdb = (
+            su.atom_records_only(run.experimental_pdb or "", cfg.TARGET_CHAIN)
+            if receptor == cfg.RECEPTOR_EXPERIMENTAL
+            else su.atom_records_only(run.esmfold_pdb or "")
+        )
     if not receptor_pdb.strip() or "ATOM" not in receptor_pdb:
         st.warning("The receptor structure for this result is not in the cache.")
         return
+
+    receptor_info = (run.meta.get("receptors") or {}).get(receptor)
+    if isinstance(receptor_info, dict) and receptor_info.get("cropped"):
+        st.caption(
+            f"Receptor cropped to the binding site: whole residues within "
+            f"{float(receptor_info['radius_a']):.0f} Å of the "
+            f"{cfg.CRYSTAL_LIGAND_RESNAME} ligand "
+            f"({receptor_info.get('n_residues', '?')} residues). Hosted DiffDock "
+            f"takes the receptor inline and rejects the full kinase domain; the "
+            f"pocket is also the only part docking uses."
+        )
 
     show_crystal = st.toggle(
         f"Overlay the {cfg.TARGET_PDB_ID} crystal ligand (grey)",
@@ -824,13 +841,14 @@ def tab_dock(run: pipeline.CachedRun, dark: bool) -> None:
             width="stretch",
         )
 
-    esmfold_rmsd = run.meta.get("observed_response_schemas", {})
-    if isinstance(esmfold_rmsd, dict) and "esmfold_vs_crystal_rmsd" in esmfold_rmsd:
+    if isinstance(receptor_info, dict) and "superposition_rmsd" in receptor_info:
         st.caption(
-            "ESMFold-receptor poses were transformed into the crystal frame "
-            f"(protein CA RMSD "
-            f"{float(esmfold_rmsd['esmfold_vs_crystal_rmsd']):.2f} Å) so the two "
-            "receptors' RMSD numbers are comparable."
+            f"The predicted model was superimposed onto {cfg.TARGET_PDB_ID} "
+            f"before docking (CA RMSD "
+            f"{float(receptor_info['superposition_rmsd']):.2f} Å over "
+            f"{receptor_info.get('n_aligned_ca', '?')} residues), so poses from "
+            f"both receptors are in the same frame and their RMSD numbers are "
+            f"directly comparable."
         )
 
 

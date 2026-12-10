@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import io
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -115,6 +116,132 @@ def truncate_to_residues(pdb_text: str, max_residues: int) -> str:
         kept.append(line.rstrip())
     kept.append("END")
     return "\n".join(kept) + "\n"
+
+
+def coords_from_block(block: str) -> np.ndarray:
+    """ATOM/HETATM coordinates from a PDB block, as an (N, 3) array."""
+    rows: list[list[float]] = []
+    for line in block.splitlines():
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        try:
+            rows.append(
+                [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+            )
+        except ValueError:
+            continue
+    return np.array(rows, dtype=float) if rows else np.empty((0, 3))
+
+
+def extract_pocket(
+    pdb_text: str,
+    reference_coords: np.ndarray,
+    radius: float = 18.0,
+    chain: str | None = None,
+) -> str:
+    """ATOM records for whole residues within ``radius`` of a reference ligand.
+
+    Hosted DiffDock takes the receptor inline, and the full EGFR kinase domain
+    is a ~201 KiB request, which the service rejects. Cropping to the binding
+    site fixes that and is the better input anyway: DiffDock only needs the
+    pocket and its surroundings, not the entire domain.
+
+    Residues are kept whole -- a residue with any atom in range contributes all
+    of its atoms -- so the receptor stays chemically sensible rather than having
+    side chains sliced off.
+    """
+    reference = np.asarray(reference_coords, dtype=float)
+    if reference.size == 0:
+        raise ValueError("No reference coordinates supplied for the pocket crop.")
+
+    by_residue: dict[str, list[str]] = {}
+    for line in pdb_text.splitlines():
+        if not line.startswith("ATOM"):
+            continue
+        if chain and line[21:22].strip() != chain:
+            continue
+        by_residue.setdefault(line[21:27], []).append(line.rstrip())
+
+    kept: list[str] = []
+    for lines in by_residue.values():
+        xyz = coords_from_block("\n".join(lines))
+        if xyz.size == 0:
+            continue
+        # Closest approach between this residue and any reference atom.
+        nearest = np.linalg.norm(
+            xyz[:, None, :] - reference[None, :, :], axis=2
+        ).min()
+        if nearest <= radius:
+            kept.extend(lines)
+
+    if not kept:
+        raise ValueError(
+            f"No residues found within {radius} A of the reference coordinates."
+        )
+    kept.append("END")
+    return "\n".join(kept) + "\n"
+
+
+@dataclass(frozen=True)
+class PocketCrop:
+    """A receptor cropped to fit a request budget."""
+
+    pdb: str
+    radius: float
+    n_residues: int
+    request_bytes: int
+    cropped: bool
+
+
+def fit_receptor_to_budget(
+    pdb_text: str,
+    reference_coords: np.ndarray,
+    overhead_bytes: int = 0,
+    max_bytes: int = 150_000,
+    radii: Sequence[float] = (22.0, 20.0, 18.0, 16.0, 14.0, 12.0, 10.0),
+    chain: str | None = None,
+) -> PocketCrop:
+    """Crop a receptor to the largest radius that fits inside ``max_bytes``.
+
+    Tries the full receptor first, then progressively tighter pockets, so a
+    small target is sent whole and a large one is cropped only as much as the
+    budget demands. ``overhead_bytes`` accounts for the rest of the request
+    body (the ligand and parameters).
+    """
+    full = atom_records_only(pdb_text, chain)
+    if len(full) + overhead_bytes <= max_bytes:
+        return PocketCrop(
+            pdb=full,
+            radius=float("inf"),
+            n_residues=len({l[21:27] for l in full.splitlines() if l.startswith("ATOM")}),
+            request_bytes=len(full) + overhead_bytes,
+            cropped=False,
+        )
+
+    last_error: Exception | None = None
+    for radius in radii:
+        try:
+            cropped = extract_pocket(pdb_text, reference_coords, radius, chain)
+        except ValueError as exc:
+            last_error = exc
+            continue
+        size = len(cropped) + overhead_bytes
+        if size <= max_bytes:
+            return PocketCrop(
+                pdb=cropped,
+                radius=radius,
+                n_residues=len(
+                    {l[21:27] for l in cropped.splitlines() if l.startswith("ATOM")}
+                ),
+                request_bytes=size,
+                cropped=True,
+            )
+
+    raise ValueError(
+        f"Could not crop the receptor under {max_bytes} bytes even at "
+        f"{min(radii)} A."
+        + (f" Last error: {last_error}" if last_error else "")
+    )
 
 
 def mean_bfactor(pdb_text: str, ca_only: bool = True) -> float:

@@ -231,6 +231,24 @@ single-sequence mode rather than omission. `BOLTZ2_PREDICT_AFFINITY=true`
 co-folds the seed ligand and returns an affinity estimate; it is off by default
 because it makes the call slower.
 
+### Socket timeout must exceed the poll window
+
+`NVCF-POLL-SECONDS` asks the service to hold the connection open while the job
+runs instead of returning 202 straight away. If the socket timeout is shorter
+than that window, the client aborts a request the server is still working on --
+and then retries it, starting a second billable inference while the first is
+still running.
+
+Boltz-2 hit exactly this: a 120s socket timeout against `NVCF-POLL-SECONDS:
+300` produced `ReadTimeout` and a retry loop, with no error from the service at
+all. NVIDIA's own snippet pairs a 300s poll with a 400s curl `--max-time`.
+
+So `Settings.http_timeout` is derived, not configured: `max(request_timeout,
+poll_seconds + 60)`. And a timeout gets `TIMEOUT_RETRIES = 1` rather than the
+full `max_retries` budget, because a timed-out request carries no id to
+reattach to and each retry is another full inference. Connection errors, where
+nothing reached the service, still get the full budget.
+
 ### mmCIF is the stored format; PDB only where DiffDock forces it
 
 Boltz-2 returns mmCIF, which is the better format: PDB's fixed-width records

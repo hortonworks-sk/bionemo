@@ -578,7 +578,11 @@ def run_pipeline(
         # the account is not entitled to it, stages 2-5 are still perfectly
         # demonstrable against the experimental structure, so record the failure
         # and carry on with a degraded run rather than losing everything.
-        progress("Fold", 0.2, f"ESMFold: {len(sequence)} residues")
+        progress(
+            "Fold", 0.2,
+            f"{settings.fold_backend}: {len(sequence)} residues "
+            f"(connection held open, up to {settings.http_timeout:.0f}s)",
+        )
         fold_result: client.FoldResult | None = None
         try:
             fold_result = stage_fold(sequence, settings, session=session)

@@ -58,6 +58,14 @@ def check_fold(settings: Settings, dump_dir: Path | None) -> bool:
     request, including in NVIDIA's own playground.
     """
     name = settings.fold_backend
+    # Folding is the slow one and the connection is held open while the job
+    # runs, so without this the script looks hung for minutes.
+    print(
+        f"        folding {len(TINY_SEQUENCE)} residues; the service holds the "
+        f"connection open, so this can take up to "
+        f"{settings.http_timeout:.0f}s...",
+        flush=True,
+    )
     try:
         result = client.fold(TINY_SEQUENCE, settings)
         if dump_dir:

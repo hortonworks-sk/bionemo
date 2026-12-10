@@ -167,6 +167,9 @@ class Settings:
 
     # --- HTTP behaviour ---------------------------------------------------
     request_timeout: float = 120.0
+    #: Asks NVCF to hold the connection open this long while the job runs,
+    #: rather than returning 202 immediately. See :attr:`http_timeout` -- the
+    #: socket timeout must exceed this or we hang up on our own request.
     poll_seconds: int = 300
     max_retries: int = 5
     backoff_base: float = 2.0
@@ -226,6 +229,19 @@ class Settings:
     @property
     def openfold2_url(self) -> str:
         return f"{self.base_url.rstrip('/')}/{self.openfold2_path.lstrip('/')}"
+
+    @property
+    def http_timeout(self) -> float:
+        """Socket timeout for a request, never shorter than the poll window.
+
+        ``NVCF-POLL-SECONDS`` asks the service to hold the connection open
+        while the job runs. If the socket timeout is shorter than that, the
+        client aborts a request the server is still working on and then retries
+        it -- starting a second expensive inference while the first is still
+        running. NVIDIA's own snippet pairs a 300s poll with a 400s curl
+        ``--max-time``, so the margin matters.
+        """
+        return max(self.request_timeout, float(self.poll_seconds) + 60.0)
 
     @property
     def boltz2_url(self) -> str:

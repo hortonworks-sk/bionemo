@@ -56,6 +56,11 @@ from config import (
 logger = logging.getLogger(__name__)
 
 #: Status codes we retry rather than raise on.
+#: A timed-out request may still be running server-side with no id to recover
+#: it, so retries are capped well below ``Settings.max_retries`` -- each retry
+#: starts a fresh inference and burns credits for nothing.
+TIMEOUT_RETRIES = 1
+
 RETRY_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
 #: Response header carrying the async request id. HTTP headers are
@@ -260,16 +265,37 @@ def invoke(
                     url,
                     headers=headers,
                     json=dict(payload),
-                    timeout=settings.request_timeout,
+                    timeout=settings.http_timeout,
                     allow_redirects=False,
                 )
             except requests.RequestException as exc:
-                if attempt >= settings.max_retries:
-                    raise BioNeMoError(f"Request to {url} failed: {exc}") from exc
+                # A read timeout is not a lost request: the service may still
+                # be running the job, and we have no request id to reattach to
+                # it. Retrying starts a *second* inference, so these get one
+                # retry rather than the full budget -- five concurrent folds
+                # would burn credits to no purpose.
+                timed_out = isinstance(
+                    exc, (requests.Timeout, requests.exceptions.ReadTimeout)
+                )
+                budget = TIMEOUT_RETRIES if timed_out else settings.max_retries
+                if attempt >= budget:
+                    hint = ""
+                    if timed_out:
+                        hint = (
+                            f" The socket timeout was {settings.http_timeout:.0f}s "
+                            f"against NVCF-POLL-SECONDS={settings.poll_seconds}. "
+                            f"If the model legitimately takes longer, raise "
+                            f"BIONEMO_TIMEOUT (and BIONEMO_DEADLINE, currently "
+                            f"{settings.total_deadline:.0f}s)."
+                        )
+                    raise BioNeMoError(
+                        f"Request to {url} failed: {exc}.{hint}"
+                    ) from exc
                 delay = (settings.backoff_base**attempt) + random.uniform(0.0, 1.0)
                 logger.warning(
-                    "%s on %s (attempt %d/%d); retrying in %.1fs",
-                    type(exc).__name__, url, attempt + 1, settings.max_retries, delay,
+                    "%s on %s after %.0fs (attempt %d/%d); retrying in %.1fs",
+                    type(exc).__name__, url, settings.http_timeout,
+                    attempt + 1, budget, delay,
                 )
                 sleep(min(delay, max(remaining(), 0.0)))
                 continue
@@ -334,7 +360,7 @@ def _resolve(
                 )
             logger.info("Following HTTP %d redirect for large result.", status)
             response = session.get(
-                location, headers=dict(headers), timeout=settings.request_timeout,
+                location, headers=dict(headers), timeout=settings.http_timeout,
                 allow_redirects=True,
             )
             continue
@@ -355,7 +381,7 @@ def _resolve(
             )
             sleep(min(delay, max(deadline - time.monotonic(), 0.0)))
             response = session.get(
-                poll_url, headers=dict(headers), timeout=settings.request_timeout,
+                poll_url, headers=dict(headers), timeout=settings.http_timeout,
                 allow_redirects=False,
             )
             continue
@@ -368,7 +394,7 @@ def _resolve(
             sleep(min(delay, max(deadline - time.monotonic(), 0.0)))
             response = session.get(
                 response.url, headers=dict(headers),
-                timeout=settings.request_timeout, allow_redirects=False,
+                timeout=settings.http_timeout, allow_redirects=False,
             )
             continue
 

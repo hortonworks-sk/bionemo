@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 
 import pytest
+import requests
 import responses
 
 import bionemo_client as client
@@ -748,3 +749,58 @@ class TestParseBoltz2:
     def test_non_object_payload_is_an_error(self):
         with pytest.raises(BioNeMoError, match="not an object"):
             parse_boltz2_response([1, 2, 3])
+
+
+class TestTimeoutHandling:
+    """A socket timeout shorter than the poll window is self-inflicted.
+
+    NVCF-POLL-SECONDS asks the service to hold the connection open while the
+    job runs. Boltz-2 hung in CAI because the socket timeout was 120s against
+    a 300s poll window, so the client aborted its own request and retried --
+    starting a fresh inference each time.
+    """
+
+    def test_socket_timeout_always_exceeds_the_poll_window(self, settings):
+        assert settings.http_timeout > settings.poll_seconds
+        # NVIDIA's own snippet pairs a 300s poll with a 400s --max-time.
+        tight = settings.with_overrides(request_timeout=10.0, poll_seconds=300)
+        assert tight.http_timeout >= 360.0
+
+    def test_a_longer_request_timeout_still_wins(self, settings):
+        generous = settings.with_overrides(request_timeout=900.0, poll_seconds=60)
+        assert generous.http_timeout == pytest.approx(900.0)
+
+    @responses.activate
+    def test_a_timeout_is_retried_once_not_five_times(self, settings, no_sleep):
+        """Each retry is a new expensive inference, so the budget is small."""
+        responses.post(settings.boltz2_url, body=requests.exceptions.ReadTimeout())
+
+        with pytest.raises(BioNeMoError, match="BIONEMO_TIMEOUT"):
+            client.invoke(settings.boltz2_url, {"polymers": []}, settings,
+                          sleep=no_sleep)
+
+        # One attempt plus one retry -- not settings.max_retries (3).
+        assert len(responses.calls) == client.TIMEOUT_RETRIES + 1
+
+    @responses.activate
+    def test_a_connection_error_still_gets_the_full_retry_budget(
+        self, settings, no_sleep
+    ):
+        # Nothing reached the service, so retrying costs nothing.
+        responses.post(
+            settings.boltz2_url, body=requests.exceptions.ConnectionError()
+        )
+        with pytest.raises(BioNeMoError):
+            client.invoke(settings.boltz2_url, {"polymers": []}, settings,
+                          sleep=no_sleep)
+        assert len(responses.calls) == settings.max_retries + 1
+
+    @responses.activate
+    def test_the_timeout_message_names_the_knobs_to_turn(self, settings, no_sleep):
+        responses.post(settings.boltz2_url, body=requests.exceptions.ReadTimeout())
+        with pytest.raises(BioNeMoError) as caught:
+            client.invoke(settings.boltz2_url, {"polymers": []}, settings,
+                          sleep=no_sleep)
+        message = str(caught.value)
+        assert "NVCF-POLL-SECONDS" in message
+        assert "BIONEMO_DEADLINE" in message

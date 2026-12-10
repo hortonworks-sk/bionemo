@@ -26,7 +26,10 @@ def _progress(stage: str, fraction: float, message: str) -> None:
     bar_width = 24
     filled = int(round(fraction * bar_width))
     bar = "#" * filled + "." * (bar_width - filled)
-    print(f"  {stage:9} [{bar}] {fraction * 100:3.0f}%  {message}", flush=True)
+    print(
+        f"  {stage:9} [{bar}] {fraction * 100:3.0f}%  {message}",
+        flush=True,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

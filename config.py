@@ -13,6 +13,23 @@ import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+#: Load a local ``.env`` for development convenience, so a key can live in a
+#: gitignored file instead of being retyped per shell. Two deliberate choices:
+#:
+#: * ``override=False`` (the default) means a real environment variable always
+#:   wins. In Cloudera AI the key comes from project environment variables, and
+#:   a stale checked-out ``.env`` must never shadow it.
+#: * The import is optional. python-dotenv is a convenience, not a runtime
+#:   dependency, so a deployment without it still works -- it just reads the
+#:   environment directly.
+_ENV_FILE = Path(__file__).resolve().parent / ".env"
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - convenience only
+    pass
+else:
+    load_dotenv(_ENV_FILE, override=False)
+
 # --------------------------------------------------------------------------
 # Public target and seed data (public sources only)
 # --------------------------------------------------------------------------

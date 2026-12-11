@@ -403,6 +403,34 @@ launch_app.py        Streamlit on $CDSW_APP_PORT (CAI Application)
 smoke_test.py        one tiny call per endpoint, pass/fail
 ```
 
+## Supplying the API key
+
+`NVIDIA_API_KEY` is read from the environment. It is never logged, never
+written to `run_meta.json` (`Settings.public_params()` excludes it), and the
+smoke test prints only its character count.
+
+**In Cloudera AI**: add it as a project environment variable
+(Project Settings > Advanced). Nothing else is needed.
+
+**Locally**: copy `.env.example` to `.env` and put the key there. `.env` is
+gitignored (`*.env`, with `!.env.example` kept), and a real environment
+variable always overrides it, so a checked-out `.env` can never shadow the
+project environment variables CAI injects. `python-dotenv` is an optional
+import -- a deployment without it reads the environment directly.
+
+For a shell-only approach that touches no disk and leaves no history entry:
+
+```powershell
+$s = Read-Host -AsSecureString "NVIDIA_API_KEY"
+$env:NVIDIA_API_KEY = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+  [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
+Remove-Variable s
+```
+
+Prefer a separate key for local development so it can be revoked without
+touching the deployment. Avoid `setx`, which writes the key to your user
+registry hive in plaintext and exposes it to every process running as you.
+
 ## Data handling
 
 Public data only. The pipeline sends the **public** EGFR sequence and structure

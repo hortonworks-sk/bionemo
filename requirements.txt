@@ -13,6 +13,11 @@ numpy>=1.24
 # upgrades it and prints a dependency-conflict warning against mlflow.
 packaging<25
 
+# Reads a gitignored local .env so a dev key need not be retyped per shell.
+# A real environment variable always wins, so this cannot shadow the project
+# environment variables Cloudera AI injects.
+python-dotenv>=1.0
+
 # --- cheminformatics ---
 rdkit>=2023.9          # official PyPI wheels; CPU-only
 biopython>=1.81        # Bio.PDB: parsing, Superimposer, RMSD

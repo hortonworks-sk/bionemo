@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
@@ -181,6 +182,23 @@ def build_headers(settings: Settings) -> dict[str, str]:
     }
 
 
+def _upstream_client_error(response: requests.Response) -> str | None:
+    """Return an upstream 4xx code quoted in a 5xx body, if there is one.
+
+    NVCF wraps a model container's own rejection in an HTTP 500 whose body
+    carries the real status, e.g. ``"Unknown error: [400] Failed to process
+    the request(s)..."``. That is a deterministic client error dressed as a
+    server error, so it must not be retried. The check is deliberately narrow:
+    a bracketed 4xx near the start of the body, nothing cleverer.
+    """
+    try:
+        body = response.text or ""
+    except Exception:  # pragma: no cover - defensive
+        return None
+    match = re.search(r"\[(4\d\d)\]", body[:400])
+    return match.group(1) if match else None
+
+
 def _payload_size(payload: Mapping[str, Any]) -> int:
     """Serialized size of a request body, in bytes."""
     try:
@@ -307,6 +325,20 @@ def invoke(
                 continue
 
             if response.status_code in RETRY_STATUS:
+                # A 5xx whose body reveals an upstream 4xx is our fault and is
+                # deterministic: retrying it just multiplies the wait. MolMIM
+                # reports a rejected parameter combination this way -- HTTP 500
+                # wrapping "[400] ... AssertionError" -- and five identical
+                # retries cost 70s and taught us nothing.
+                upstream = _upstream_client_error(response)
+                if upstream:
+                    raise BioNeMoHTTPError(
+                        response.status_code, url,
+                        response.text
+                        + " | Not retried: the body reports an upstream "
+                        + f"{upstream} error, so the request itself is being "
+                        + "rejected and retrying cannot help.",
+                    )
                 gateway = response.status_code in GATEWAY_TIMEOUT_STATUS
                 budget = TIMEOUT_RETRIES if gateway else settings.max_retries
                 if attempt >= budget:
@@ -960,6 +992,39 @@ def fold(
     )
 
 
+def molmim_payload(
+    smiles: str, settings: Settings, *, num_molecules: int | None = None
+) -> dict[str, Any]:
+    """Build a MolMIM request body, honouring its undocumented invariant.
+
+    MolMIM asserts ``num_samples <= popsize`` server-side -- that is,
+    ``num_molecules`` must not exceed ``particles``. Violating it returns an
+    HTTP 500 wrapping an upstream 400 and a Python ``AssertionError``, with the
+    real cause buried in a Triton traceback. The published schema documents the
+    two ranges independently (``num_molecules`` 1-100, ``particles`` 2-1000)
+    and never mentions the relationship, so it is enforced here: ``particles``
+    is raised to at least ``num_molecules`` rather than sent as configured.
+
+    CMA-ES samples from a population, so a population smaller than the number
+    of molecules asked for could not produce distinct results anyway.
+    """
+    wanted = int(num_molecules or settings.molmim_num_molecules)
+    body: dict[str, Any] = {
+        "smi": smiles,
+        "algorithm": settings.molmim_algorithm,
+        "num_molecules": wanted,
+        "property_name": settings.molmim_property,
+        "minimize": bool(settings.molmim_minimize),
+        "min_similarity": float(settings.molmim_min_similarity),
+        "particles": max(int(settings.molmim_particles), wanted),
+        "iterations": int(settings.molmim_iterations),
+    }
+    if settings.molmim_algorithm.lower() == "none":
+        # scaled_radius only applies to plain random sampling.
+        body["scaled_radius"] = float(settings.molmim_scaled_radius)
+    return body
+
+
 def generate_molecules(
     smiles: str,
     settings: Settings,
@@ -972,19 +1037,7 @@ def generate_molecules(
 
     Field names and ranges are the verified hosted request schema.
     """
-    body = {
-        "smi": smiles,
-        "algorithm": settings.molmim_algorithm,
-        "num_molecules": int(num_molecules or settings.molmim_num_molecules),
-        "property_name": settings.molmim_property,
-        "minimize": bool(settings.molmim_minimize),
-        "min_similarity": float(settings.molmim_min_similarity),
-        "particles": int(settings.molmim_particles),
-        "iterations": int(settings.molmim_iterations),
-    }
-    if settings.molmim_algorithm.lower() == "none":
-        # scaled_radius only applies to plain random sampling.
-        body["scaled_radius"] = float(settings.molmim_scaled_radius)
+    body = molmim_payload(smiles, settings, num_molecules=num_molecules)
 
     payload, elapsed = invoke(
         settings.molmim_url, body, settings, session=session, sleep=sleep

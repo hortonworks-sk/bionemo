@@ -202,6 +202,7 @@ def atom_records_only(pdb_text: str, chain: str | None = None) -> str:
     and it conveniently also removes HETATM records -- the AQ4 crystal ligand
     and the waters -- so the receptor we dock into is genuinely apo.
     """
+    pdb_text = to_pdb(pdb_text)
     kept: list[str] = []
     for line in pdb_text.splitlines():
         if not line.startswith("ATOM"):
@@ -215,6 +216,7 @@ def atom_records_only(pdb_text: str, chain: str | None = None) -> str:
 
 def extract_hetatm(pdb_text: str, resname: str, chain: str | None = None) -> str:
     """Pull one HETATM group (e.g. the AQ4 crystal ligand) into its own block."""
+    pdb_text = to_pdb(pdb_text)
     target = resname.strip().upper()
     kept: list[str] = []
     for line in pdb_text.splitlines():
@@ -238,6 +240,7 @@ def truncate_to_residues(pdb_text: str, max_residues: int) -> str:
     size limits, so a small receptor distinguishes "my request schema is wrong"
     from "my payload is too big".
     """
+    pdb_text = to_pdb(pdb_text)
     kept: list[str] = []
     seen: list[str] = []
     for line in pdb_text.splitlines():
@@ -256,6 +259,7 @@ def truncate_to_residues(pdb_text: str, max_residues: int) -> str:
 
 def coords_from_block(block: str) -> np.ndarray:
     """ATOM/HETATM coordinates from a PDB block, as an (N, 3) array."""
+    block = to_pdb(block)
     rows: list[list[float]] = []
     for line in block.splitlines():
         if not line.startswith(("ATOM", "HETATM")):
@@ -286,6 +290,7 @@ def extract_pocket(
     of its atoms -- so the receptor stays chemically sensible rather than having
     side chains sliced off.
     """
+    pdb_text = to_pdb(pdb_text)
     reference = np.asarray(reference_coords, dtype=float)
     if reference.size == 0:
         raise ValueError("No reference coordinates supplied for the pocket crop.")
@@ -382,12 +387,14 @@ def fit_receptor_to_budget(
 
 def mean_bfactor(pdb_text: str, ca_only: bool = True) -> float:
     """Mean B-factor. For ESMFold output this is mean per-residue confidence."""
+    pdb_text = to_pdb(pdb_text)
     values = bfactors(pdb_text, ca_only=ca_only)
     return float(sum(values) / len(values)) if values else 0.0
 
 
 def bfactors(pdb_text: str, ca_only: bool = True) -> list[float]:
     """B-factor column values (fixed-width columns 61-66 per the PDB spec)."""
+    pdb_text = to_pdb(pdb_text)
     out: list[float] = []
     for line in pdb_text.splitlines():
         if not line.startswith(("ATOM", "HETATM")):
@@ -517,6 +524,7 @@ def ca_superimpose(
 
 def transform_pdb(pdb_text: str, transform: Superposition) -> str:
     """Rewrite ATOM/HETATM coordinates through ``transform``."""
+    pdb_text = to_pdb(pdb_text)
     out: list[str] = []
     for line in pdb_text.splitlines():
         if not line.startswith(("ATOM", "HETATM")):

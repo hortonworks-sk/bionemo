@@ -235,7 +235,7 @@ class TestFoldFailureIsNonFatal:
         assert len(report.filtered) > 0
         assert report.meta["fold_available"] is False
         assert report.meta["mean_confidence"] is None
-        assert any("ESMFold unavailable" in e for e in report.errors)
+        assert any("returned no structure" in e for e in report.errors)
         # Only the experimental receptor was used.
         assert set(report.hits["receptor"]) == {cfg.RECEPTOR_EXPERIMENTAL}
         # No predicted structure was cached, but the experimental one was.

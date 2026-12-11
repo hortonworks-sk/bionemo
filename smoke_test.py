@@ -108,16 +108,15 @@ def check_fold(settings: Settings, dump_dir: Path | None) -> bool:
 
 def check_molmim(settings: Settings, dump_dir: Path | None) -> bool:
     name = "molmim"
-    body = {
-        "smi": TINY_SMILES,
-        "algorithm": "CMA-ES",
-        "num_molecules": 3,
-        "property_name": "QED",
-        "minimize": False,
-        "min_similarity": 0.4,
-        "particles": 8,
-        "iterations": 2,
-    }
+    # Built by the same function the pipeline uses, so a parameter combination
+    # that the real run would reject cannot pass here. Only the sizes are
+    # reduced, to keep the check cheap.
+    body = client.molmim_payload(
+        TINY_SMILES,
+        settings.with_overrides(
+            molmim_num_molecules=3, molmim_particles=8, molmim_iterations=2
+        ),
+    )
     try:
         payload, elapsed = client.invoke(settings.molmim_url, body, settings)
         if dump_dir:

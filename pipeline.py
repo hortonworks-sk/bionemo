@@ -588,13 +588,15 @@ def run_pipeline(
             fold_result = stage_fold(sequence, settings, session=session)
         except (client.BioNeMoError, ValueError) as exc:
             errors.append(
-                f"ESMFold unavailable, so this run has no predicted structure "
+                f"{settings.fold_backend} returned no structure for this run "
                 f"({exc}). The Fold tab falls back to the experimental "
                 f"{cfg.TARGET_PDB_ID} structure and docking uses the "
                 f"experimental receptor only."
             )
-            raw_keys["esmfold"] = {"error": str(exc)}
-            progress("Fold", 1.0, "ESMFold unavailable; continuing")
+            raw_keys["esmfold"] = {
+                "backend": settings.fold_backend, "error": str(exc)
+            }
+            progress("Fold", 1.0, f"{settings.fold_backend} unavailable; continuing")
         else:
             fold_artifact = (
                 RunStore.PREDICTED_CIF
